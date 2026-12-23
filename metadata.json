@@ -1,0 +1,6 @@
+{
+  "name": "Studio Video Muse",
+  "description": "Tukar gambar yang dimuat naik kepada video menegak 9:16 (720p, 8–15 saat) dengan sehingga 4 penjanaan serentak menggunakan Muse Video 2.0.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
