@@ -27,17 +27,32 @@ export function buildNovaiVideoRequest(input: {
   };
 }
 
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+}
+
+function firstString(rec: Record<string, unknown> | null, keys: string[]): string | null {
+  if (!rec) return null;
+  for (const key of keys) {
+    const v = rec[key];
+    if (typeof v === "string" && v.trim()) return v.trim();
+  }
+  return null;
+}
+
+const VIDEO_URL_KEYS = ["video_url", "url", "result_url", "videoUrl", "output_url"];
+
 export function extractNovaiVideoUrl(payload: Record<string, unknown> | null | undefined): string | null {
   if (!payload || typeof payload !== "object") return null;
 
-  if (typeof payload.video_url === "string" && payload.video_url.trim()) {
-    return payload.video_url.trim();
-  }
+  const top = firstString(payload, ["video_url", "result_url", "videoUrl"]);
+  if (top) return top;
 
-  if (Array.isArray(payload.video_result)) {
-    for (const item of payload.video_result) {
-      if (item && typeof item === "object" && typeof (item as Record<string, unknown>).url === "string") {
-        const u = ((item as Record<string, unknown>).url as string).trim();
+  for (const listKey of ["video_result", "results", "videos"]) {
+    const list = payload[listKey];
+    if (Array.isArray(list)) {
+      for (const item of list) {
+        const u = typeof item === "string" && item.trim() ? item.trim() : firstString(asRecord(item), VIDEO_URL_KEYS);
         if (u) return u;
       }
     }
@@ -45,18 +60,33 @@ export function extractNovaiVideoUrl(payload: Record<string, unknown> | null | u
 
   if (Array.isArray(payload.data)) {
     for (const item of payload.data) {
-      if (item && typeof item === "object") {
-        const rec = item as Record<string, unknown>;
-        if (typeof rec.video_url === "string" && rec.video_url.trim()) return rec.video_url.trim();
-        if (typeof rec.url === "string" && rec.url.trim()) return rec.url.trim();
+      const u = firstString(asRecord(item), VIDEO_URL_KEYS);
+      if (u) return u;
+    }
+  }
+
+  // `data` may be an object instead of an array
+  const dataObj = asRecord(payload.data);
+  if (dataObj) {
+    const u = firstString(dataObj, VIDEO_URL_KEYS);
+    if (u) return u;
+    for (const nestedKey of ["video_result", "output", "result"]) {
+      const nested = dataObj[nestedKey];
+      if (Array.isArray(nested)) {
+        for (const item of nested) {
+          const nu = firstString(asRecord(item), VIDEO_URL_KEYS);
+          if (nu) return nu;
+        }
+      } else {
+        const nu = firstString(asRecord(nested), VIDEO_URL_KEYS);
+        if (nu) return nu;
       }
     }
   }
 
-  if (payload.output && typeof payload.output === "object") {
-    const out = payload.output as Record<string, unknown>;
-    if (typeof out.video_url === "string" && out.video_url.trim()) return out.video_url.trim();
-    if (typeof out.url === "string" && out.url.trim()) return out.url.trim();
+  for (const objKey of ["output", "result", "video"]) {
+    const u = firstString(asRecord(payload[objKey]), VIDEO_URL_KEYS);
+    if (u) return u;
   }
 
   if (typeof payload.url === "string" && payload.url.trim()) {
@@ -64,6 +94,65 @@ export function extractNovaiVideoUrl(payload: Record<string, unknown> | null | u
   }
 
   return null;
+}
+
+export type MappedVideoStatus = "queued" | "processing" | "completed" | "failed";
+
+/**
+ * Maps upstream status strings (Meta, OpenRouter, NovAI) to the app's 4 states.
+ * Unknown values fall back to "queued" (client keeps polling, bounded by a timeout).
+ */
+export function mapRemoteStatus(rawStatus: unknown): MappedVideoStatus {
+  const status = typeof rawStatus === "string" ? rawStatus.trim().toLowerCase().replace(/[\s-]+/g, "_") : "";
+  if (["completed", "succeeded", "succeed", "done", "ready", "success", "finished", "finish"].includes(status)) {
+    return "completed";
+  }
+  if (
+    ["failed", "error", "cancelled", "canceled", "expired", "fail", "failure", "timeout", "timed_out", "rejected"].includes(
+      status
+    )
+  ) {
+    return "failed";
+  }
+  if (["processing", "in_progress", "running", "generating"].includes(status)) {
+    return "processing";
+  }
+  // "submitted", "pending", "waiting", "queued", "" and anything unknown
+  return "queued";
+}
+
+/** Reads the raw upstream status from any of the fields NovAI-style APIs use. */
+export function extractNovaiRawStatus(payload: Record<string, unknown> | null | undefined): string {
+  const p = asRecord(payload);
+  if (!p) return "";
+  const data = asRecord(p.data);
+  const candidates = [p.status, p.task_status, p.state, data?.status, data?.task_status, data?.state];
+  for (const c of candidates) {
+    if (typeof c === "string" && c.trim()) return c.trim();
+  }
+  return "";
+}
+
+export interface NovaiPollResolution {
+  rawStatus: string;
+  mappedStatus: MappedVideoStatus;
+  videoUrl: string | null;
+  hasVideoUrl: boolean;
+}
+
+/**
+ * Resolves a NovAI poll response. A safe public HTTPS video URL means the job is
+ * done, even if the status field uses an unexpected word — unless the job failed.
+ */
+export function resolveNovaiPoll(payload: Record<string, unknown> | null | undefined): NovaiPollResolution {
+  const rawStatus = extractNovaiRawStatus(payload);
+  let mappedStatus = mapRemoteStatus(rawStatus);
+  const extracted = extractNovaiVideoUrl(payload);
+  const videoUrl = extracted && isSafePublicHttpsUrl(extracted) ? extracted : null;
+  if (videoUrl && mappedStatus !== "failed") {
+    mappedStatus = "completed";
+  }
+  return { rawStatus, mappedStatus, videoUrl, hasVideoUrl: Boolean(videoUrl) };
 }
 
 /**

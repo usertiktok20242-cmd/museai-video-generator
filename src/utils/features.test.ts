@@ -6,8 +6,11 @@ import {
   NOVAI_SIGNUP_URL,
   buildNovaiVideoRequest,
   clampNovaiDuration,
+  extractNovaiRawStatus,
   extractNovaiVideoUrl,
   isSafePublicHttpsUrl,
+  mapRemoteStatus,
+  resolveNovaiPoll,
   validateUserEmailHeader,
 } from "./novaiApi";
 import {
@@ -136,4 +139,53 @@ test("multi-model registry covers NovAI, all 5 web platforms (incl. Google Flow 
   assert.ok(copied.includes("Aspect ratio 9:16"));
   assert.ok(copied.includes("10s"));
   assert.ok(copied.includes("2 reference images"));
+});
+
+test("NovAI status mapping recognises SUCCESS / finished / fail / timeout / submitted variants", () => {
+  for (const v of ["SUCCESS", "success", "finished", "FINISH", "completed", "succeeded"]) {
+    assert.equal(mapRemoteStatus(v), "completed", v);
+  }
+  for (const v of ["FAIL", "failure", "TIMEOUT", "rejected", "failed", "error"]) {
+    assert.equal(mapRemoteStatus(v), "failed", v);
+  }
+  for (const v of ["submitted", "PENDING", "waiting", "queued", "", "something_new"]) {
+    assert.equal(mapRemoteStatus(v), "queued", v);
+  }
+  assert.equal(mapRemoteStatus("IN_PROGRESS"), "processing");
+});
+
+test("NovAI poll: task_status SUCCESS and data object with url resolve to completed", () => {
+  const a = resolveNovaiPoll({ id: "t1", task_status: "SUCCESS", video_result: [{ url: "https://cdn.example.com/a.mp4" }] });
+  assert.equal(a.rawStatus, "SUCCESS");
+  assert.equal(a.mappedStatus, "completed");
+  assert.equal(a.videoUrl, "https://cdn.example.com/a.mp4");
+
+  const b = resolveNovaiPoll({ data: { status: "SUCCESS", url: "https://cdn.example.com/b.mp4" } });
+  assert.equal(b.rawStatus, "SUCCESS");
+  assert.equal(b.mappedStatus, "completed");
+  assert.equal(b.videoUrl, "https://cdn.example.com/b.mp4");
+  assert.equal(b.hasVideoUrl, true);
+
+  const c = resolveNovaiPoll({ status: "queued", data: { task_status: "PROCESSING" } });
+  // top-level status wins when present
+  assert.equal(c.mappedStatus, "queued");
+  assert.equal(extractNovaiRawStatus({ data: { task_status: "PROCESSING" } }), "PROCESSING");
+});
+
+test("NovAI poll: FAIL maps to failed even if a url is present", () => {
+  const f = resolveNovaiPoll({ task_status: "FAIL", result_url: "https://cdn.example.com/x.mp4" });
+  assert.equal(f.mappedStatus, "failed");
+});
+
+test("NovAI poll: a safe HTTPS video url implies completed even with unknown status; unsafe urls do not", () => {
+  const u = resolveNovaiPoll({ status: "weird_state", result_url: "https://cdn.example.com/done.mp4" });
+  assert.equal(u.mappedStatus, "completed");
+  assert.equal(u.videoUrl, "https://cdn.example.com/done.mp4");
+
+  const d = resolveNovaiPoll({ data: { result_url: "https://cdn.example.com/obj.mp4" } });
+  assert.equal(d.mappedStatus, "completed");
+
+  const unsafe = resolveNovaiPoll({ status: "processing", video_url: "http://localhost/v.mp4" });
+  assert.equal(unsafe.mappedStatus, "processing");
+  assert.equal(unsafe.hasVideoUrl, false);
 });

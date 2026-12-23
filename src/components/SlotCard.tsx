@@ -88,6 +88,10 @@ export function SlotCard({
   const hasImage = imageCount > 0;
   const canAddMore = imageCount < MAX_IMAGES_PER_SLOT && !isGenerating;
   const activeModel = getVideoModel(slot.modelId);
+  const generatingCopy =
+    activeModel.apiProvider === "novai"
+      ? "NovAI CogVideoX-Flash sedang menjana video daripada prompt teks..."
+      : `Muse Video 2.0 sedang menganimasikan ${imageCount > 1 ? `${imageCount} gambar rujukan` : "gambar rujukan"}`;
   const isHubModel = activeModel.mode === "hub";
   const hasPrompt = slot.prompt.trim().length >= 3;
   const canGenerate = (!activeModel.requiresImage || hasImage) && hasPrompt && !isGenerating;
@@ -265,9 +269,16 @@ export function SlotCard({
                   {formatElapsed(slot.elapsedSec)}
                   {typeof slot.progress === "number" ? ` · ${Math.round(slot.progress)}%` : ""}
                 </p>
-                <p className="mt-2 text-xs text-[#D1D5DB]">
-                  Muse Video 2.0 sedang menganimasikan {imageCount > 1 ? `${imageCount} gambar rujukan` : "bingkai"}
-                </p>
+                <p className="mt-2 text-xs text-[#D1D5DB]">{generatingCopy}</p>
+                <button
+                  type="button"
+                  onClick={() => onCancelSlot(slot.id)}
+                  aria-label={`Batal penjanaan ${slotLabel}`}
+                  className="mt-4 flex min-h-9 items-center justify-center gap-1.5 rounded-lg border border-white/25 bg-black/60 px-4 py-1.5 text-xs font-semibold text-[#F3F4F6] transition-colors hover:border-[#EF4444]/70 hover:text-[#FCA5A5] focus-visible:outline-2 focus-visible:outline-[#E5A93C]"
+                >
+                  <Square className="h-3 w-3" aria-hidden="true" />
+                  <span>Batal</span>
+                </button>
               </div>
             )}
 
@@ -321,6 +332,27 @@ export function SlotCard({
               </div>
             )}
           </>
+        ) : isGenerating ? (
+          <div className="flex h-full w-full flex-col items-center justify-center bg-black/55 px-4 text-center">
+            <Loader2 className="mb-3 h-7 w-7 animate-spin text-[#E5A93C]" aria-hidden="true" />
+            <p className="text-sm font-semibold text-[#F3F4F6]">
+              {slot.status === "queued" ? "Dalam giliran..." : "Menjana video 720p..."}
+            </p>
+            <p className="mt-1 font-mono text-xs text-[#E5A93C] tabular-nums">
+              {formatElapsed(slot.elapsedSec)}
+              {typeof slot.progress === "number" ? ` · ${Math.round(slot.progress)}%` : ""}
+            </p>
+            <p className="mt-2 text-xs text-[#D1D5DB]">{generatingCopy}</p>
+            <button
+              type="button"
+              onClick={() => onCancelSlot(slot.id)}
+              aria-label={`Batal penjanaan ${slotLabel}`}
+              className="mt-4 flex min-h-9 items-center justify-center gap-1.5 rounded-lg border border-white/25 bg-black/60 px-4 py-1.5 text-xs font-semibold text-[#F3F4F6] transition-colors hover:border-[#EF4444]/70 hover:text-[#FCA5A5] focus-visible:outline-2 focus-visible:outline-[#E5A93C]"
+            >
+              <Square className="h-3 w-3" aria-hidden="true" />
+              <span>Batal</span>
+            </button>
+          </div>
         ) : (
           /* Empty upload dropzone */
           <div className="flex h-full w-full flex-col items-center justify-center px-5 text-center">
@@ -586,7 +618,7 @@ export function SlotCard({
             className="flex min-h-10 w-full items-center justify-center gap-2 rounded-lg border border-white/[0.14] bg-white/[0.04] px-4 py-2 text-xs font-semibold text-[#F3F4F6] transition-colors hover:border-[#EF4444]/60 hover:text-[#FCA5A5] focus-visible:outline-2 focus-visible:outline-[#E5A93C]"
           >
             <Square className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Henti {slotLabel}</span>
+            <span>Batal {slotLabel}</span>
           </button>
         ) : isCompleted && slot.videoUrl ? (
           <div className="flex items-center gap-2">

@@ -49,6 +49,10 @@ import {
 const HISTORY_STORAGE_KEY = "studio_video_muse_history_v1";
 const MAX_HISTORY_ENTRIES = 30;
 const POLL_INTERVAL_MS = 5000;
+const NOVAI_POLL_TIMEOUT_MS = 6 * 60 * 1000;
+const META_POLL_TIMEOUT_MS = 8 * 60 * 1000;
+const POLL_TIMEOUT_MESSAGE = "Masa menunggu tamat — cuba jana semula.";
+const JOB_LOST_MESSAGE = "Tugasan video tidak ditemui. Pelayan mungkin telah dimulakan semula. Sila jana semula.";
 
 function readFileAsDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -723,11 +727,30 @@ export default function App() {
           progress?: number;
           error?: string;
           videoUrl?: string;
+          code?: string;
         };
+
+        if (res.status === 404 || data.code === "JOB_NOT_FOUND") {
+          // Job vanished (e.g. Render restarted / spun down): stop polling instead of looping.
+          clearSlotTimers(slotId);
+          const lostMessage = data.error || JOB_LOST_MESSAGE;
+          setSlots((prev) =>
+            prev.map((s) =>
+              s.id === slotId
+                ? { ...s, status: "failed", errorMessage: lostMessage, errorCode: "JOB_NOT_FOUND", progress: null }
+                : s
+            )
+          );
+          return;
+        }
 
         if (!res.ok) {
           throw new Error(data.error || `Gagal menyemak status (HTTP ${res.status}).`);
         }
+
+        const pollTimeoutMs = snapshotMeta.provider === "novai" ? NOVAI_POLL_TIMEOUT_MS : META_POLL_TIMEOUT_MS;
+        const currentSlot = slotsRef.current.find((s) => s.id === slotId);
+        const startedAt = currentSlot?.startedAt ?? null;
 
         const nextStatus = parseApiStatus(data.status);
         if (nextStatus === "completed") {
@@ -806,6 +829,18 @@ export default function App() {
               : s
           )
         );
+
+        if (startedAt && Date.now() - startedAt > pollTimeoutMs) {
+          clearSlotTimers(slotId);
+          setSlots((prev) =>
+            prev.map((s) =>
+              s.id === slotId
+                ? { ...s, status: "failed", errorMessage: POLL_TIMEOUT_MESSAGE, errorCode: "POLL_TIMEOUT", progress: null }
+                : s
+            )
+          );
+          return;
+        }
 
         const nextTimer = window.setTimeout(() => {
           void pollSlotStatus(slotId, jobId, snapshotMeta);
@@ -1048,8 +1083,10 @@ export default function App() {
           s.id === slotId
             ? {
                 ...s,
-                status: s.imageDataUrl ? "ready" : "empty",
+                status: getSlotImages(s).length > 0 ? "ready" : "empty",
                 jobId: null,
+                errorMessage: null,
+                errorCode: null,
                 progress: null,
                 startedAt: null,
                 elapsedSec: 0,

@@ -19,8 +19,10 @@ import {
   NOVAI_SIGNUP_URL,
   buildNovaiVideoRequest,
   clampNovaiDuration,
-  extractNovaiVideoUrl,
+  extractNovaiRawStatus,
   isSafePublicHttpsUrl,
+  mapRemoteStatus,
+  resolveNovaiPoll,
   validateUserEmailHeader,
 } from "./src/utils/novaiApi";
 import { getMytDateKey } from "./src/utils/credits";
@@ -123,20 +125,6 @@ function clampDuration(raw: unknown): number {
   const num = Number(raw);
   if (!Number.isFinite(num)) return 10;
   return Math.min(MAX_DURATION_SEC, Math.max(MIN_DURATION_SEC, Math.round(num)));
-}
-
-function mapRemoteStatus(rawStatus: unknown): "queued" | "processing" | "completed" | "failed" {
-  const status = typeof rawStatus === "string" ? rawStatus.toLowerCase() : "";
-  if (status === "completed" || status === "succeeded" || status === "done" || status === "ready") {
-    return "completed";
-  }
-  if (status === "failed" || status === "error" || status === "cancelled" || status === "canceled" || status === "expired") {
-    return "failed";
-  }
-  if (status === "processing" || status === "in_progress" || status === "running" || status === "generating") {
-    return "processing";
-  }
-  return "queued";
 }
 
 function isAllowedVideoUrl(rawUrl: string, provider: VideoProvider): boolean {
@@ -307,21 +295,25 @@ app.post("/api/videos", async (req: Request, res: Response) => {
       }
 
       const remoteId = typeof upstreamJson?.id === "string" ? upstreamJson.id : "";
-      const rawStatus = typeof upstreamJson?.status === "string" ? upstreamJson.status : "queued";
+      const created = resolveNovaiPoll(upstreamJson);
+      const rawStatus = created.rawStatus || "queued";
       if (!remoteId) {
         res.status(502).json({ error: "Pelayan NovAI tidak memulangkan ID tugasan video yang sah." });
         return;
       }
 
       const localId = `novai:${crypto.randomUUID()}`;
-      const immediateUrl = extractNovaiVideoUrl(upstreamJson);
+      const immediateUrl = created.videoUrl;
+      console.log(
+        `[video-create] job=${localId} provider=novai rawStatus=${JSON.stringify(rawStatus)} videoUrl=${immediateUrl ? "yes" : "no"}`
+      );
       jobStore.set(localId, {
         localId,
         provider: "novai",
         remoteId,
         model: NOVAI_DEFAULT_MODEL,
         createdAt: Date.now(),
-        signedDownloadUrl: immediateUrl && isSafePublicHttpsUrl(immediateUrl) ? immediateUrl : undefined,
+        signedDownloadUrl: immediateUrl ?? undefined,
       });
       pruneJobStore();
 
@@ -329,7 +321,7 @@ app.post("/api/videos", async (req: Request, res: Response) => {
         id: localId,
         provider: "novai",
         model: NOVAI_DEFAULT_MODEL,
-        status: mapRemoteStatus(rawStatus),
+        status: created.mappedStatus,
         duration: clampNovaiDuration(body.duration),
         resolution: "720p",
         aspectRatio: ratio,
@@ -493,7 +485,11 @@ app.get("/api/videos/:id", async (req: Request, res: Response) => {
   const localId = req.params.id;
   const job = jobStore.get(localId);
   if (!job) {
-    res.status(404).json({ error: "Tugasan video tidak ditemui atau telah tamat tempoh." });
+    console.log(`[video-poll] job=${localId.slice(0, 48)} not found (server restarted or job expired)`);
+    res.status(404).json({
+      code: "JOB_NOT_FOUND",
+      error: "Tugasan video tidak ditemui. Pelayan mungkin telah dimulakan semula. Sila jana semula.",
+    });
     return;
   }
 
@@ -508,27 +504,43 @@ app.get("/api/videos/:id", async (req: Request, res: Response) => {
     }
 
     try {
-      const statusUrl = `${NOVAI_BASE_URL}/video/generations/${encodeURIComponent(job.remoteId)}?model=${encodeURIComponent(job.model)}`;
-      const upstreamRes = await fetch(statusUrl, {
+      const baseStatusUrl = `${NOVAI_BASE_URL}/video/generations/${encodeURIComponent(job.remoteId)}`;
+      // NovAI's official examples poll without ?model=; only add it if the plain URL is rejected.
+      let upstreamRes = await fetch(baseStatusUrl, {
         headers: { Authorization: `Bearer ${novaiKey}` },
       });
-      const payload = (await upstreamRes.json().catch(() => null)) as Record<string, unknown> | null;
+      let payload = (await upstreamRes.json().catch(() => null)) as Record<string, unknown> | null;
+      if (upstreamRes.status === 400 || upstreamRes.status === 404) {
+        const retryRes = await fetch(`${baseStatusUrl}?model=${encodeURIComponent(job.model)}`, {
+          headers: { Authorization: `Bearer ${novaiKey}` },
+        });
+        const retryPayload = (await retryRes.json().catch(() => null)) as Record<string, unknown> | null;
+        if (retryRes.ok || upstreamRes.status === 404) {
+          upstreamRes = retryRes;
+          payload = retryPayload;
+        }
+      }
 
       if (!upstreamRes.ok) {
+        console.log(
+          `[video-poll] job=${localId} provider=novai upstreamHttp=${upstreamRes.status} rawStatus=${JSON.stringify(extractNovaiRawStatus(payload))}`
+        );
         res.status(upstreamRes.status >= 400 && upstreamRes.status < 600 ? upstreamRes.status : 502).json({
           error: extractUpstreamError(payload, `Gagal menyemak status video NovAI (HTTP ${upstreamRes.status}).`),
         });
         return;
       }
 
-      const mappedStatus = mapRemoteStatus(payload?.status);
+      const resolved = resolveNovaiPoll(payload);
+      const mappedStatus = resolved.mappedStatus;
       const progress = typeof payload?.progress === "number" ? Math.min(100, Math.max(0, payload.progress)) : undefined;
 
-      if (mappedStatus === "completed") {
-        const videoUrl = extractNovaiVideoUrl(payload);
-        if (videoUrl && isSafePublicHttpsUrl(videoUrl)) {
-          job.signedDownloadUrl = videoUrl;
-        }
+      console.log(
+        `[video-poll] job=${localId} provider=novai rawStatus=${JSON.stringify(resolved.rawStatus)} mapped=${mappedStatus} videoUrl=${resolved.hasVideoUrl ? "yes" : "no"} ageSec=${Math.round((Date.now() - job.createdAt) / 1000)}`
+      );
+
+      if (mappedStatus === "completed" && resolved.videoUrl) {
+        job.signedDownloadUrl = resolved.videoUrl;
       }
 
       const errorMessage =
@@ -536,12 +548,16 @@ app.get("/api/videos/:id", async (req: Request, res: Response) => {
           ? extractUpstreamError(payload, "Penjanaan video gagal di pelayan NovAI.")
           : undefined;
 
+      // Completed upstream but the video link is not published yet: keep polling (client timeout applies).
+      const clientStatus =
+        mappedStatus === "completed" && !job.signedDownloadUrl ? "processing" : mappedStatus;
+
       res.json({
         id: localId,
-        status: mappedStatus,
+        status: clientStatus,
         progress,
         error: errorMessage,
-        videoUrl: mappedStatus === "completed" ? `/api/videos/${encodeURIComponent(localId)}/content` : undefined,
+        videoUrl: clientStatus === "completed" ? `/api/videos/${encodeURIComponent(localId)}/content` : undefined,
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : "Ralat rangkaian semasa menyemak status NovAI.";

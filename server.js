@@ -75,6 +75,160 @@ function buildMetaVideoRequest(input) {
   };
 }
 
+// src/utils/credits.ts
+function normalizeEmail(raw) {
+  return raw.trim().toLowerCase();
+}
+function isValidEmail(raw) {
+  const email = normalizeEmail(raw);
+  if (!email || email.length > 254) return false;
+  return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email);
+}
+function getMytDateKey(nowMs = Date.now()) {
+  const mytMs = nowMs + 8 * 60 * 60 * 1e3;
+  const d = new Date(mytMs);
+  const year = d.getUTCFullYear();
+  const month = String(d.getUTCMonth() + 1).padStart(2, "0");
+  const day = String(d.getUTCDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+// src/utils/novaiApi.ts
+var NOVAI_BASE_URL = "https://aiapi-pro.com/v1";
+var NOVAI_SIGNUP_URL = "https://aiapi-pro.com/register";
+var NOVAI_DEFAULT_MODEL = "cogvideox-flash";
+function clampNovaiDuration(raw) {
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return 5;
+  if (num >= 6) return 6;
+  return 5;
+}
+function buildNovaiVideoRequest(input) {
+  return {
+    model: input.model || NOVAI_DEFAULT_MODEL,
+    prompt: input.prompt.trim(),
+    duration: clampNovaiDuration(input.duration),
+    ratio: toMuseRatio(input.ratio)
+  };
+}
+function asRecord(value) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : null;
+}
+function firstString(rec, keys) {
+  if (!rec) return null;
+  for (const key of keys) {
+    const v = rec[key];
+    if (typeof v === "string" && v.trim()) return v.trim();
+  }
+  return null;
+}
+var VIDEO_URL_KEYS = ["video_url", "url", "result_url", "videoUrl", "output_url"];
+function extractNovaiVideoUrl(payload) {
+  if (!payload || typeof payload !== "object") return null;
+  const top = firstString(payload, ["video_url", "result_url", "videoUrl"]);
+  if (top) return top;
+  for (const listKey of ["video_result", "results", "videos"]) {
+    const list = payload[listKey];
+    if (Array.isArray(list)) {
+      for (const item of list) {
+        const u = typeof item === "string" && item.trim() ? item.trim() : firstString(asRecord(item), VIDEO_URL_KEYS);
+        if (u) return u;
+      }
+    }
+  }
+  if (Array.isArray(payload.data)) {
+    for (const item of payload.data) {
+      const u = firstString(asRecord(item), VIDEO_URL_KEYS);
+      if (u) return u;
+    }
+  }
+  const dataObj = asRecord(payload.data);
+  if (dataObj) {
+    const u = firstString(dataObj, VIDEO_URL_KEYS);
+    if (u) return u;
+    for (const nestedKey of ["video_result", "output", "result"]) {
+      const nested = dataObj[nestedKey];
+      if (Array.isArray(nested)) {
+        for (const item of nested) {
+          const nu = firstString(asRecord(item), VIDEO_URL_KEYS);
+          if (nu) return nu;
+        }
+      } else {
+        const nu = firstString(asRecord(nested), VIDEO_URL_KEYS);
+        if (nu) return nu;
+      }
+    }
+  }
+  for (const objKey of ["output", "result", "video"]) {
+    const u = firstString(asRecord(payload[objKey]), VIDEO_URL_KEYS);
+    if (u) return u;
+  }
+  if (typeof payload.url === "string" && payload.url.trim()) {
+    return payload.url.trim();
+  }
+  return null;
+}
+function mapRemoteStatus(rawStatus) {
+  const status = typeof rawStatus === "string" ? rawStatus.trim().toLowerCase().replace(/[\s-]+/g, "_") : "";
+  if (["completed", "succeeded", "succeed", "done", "ready", "success", "finished", "finish"].includes(status)) {
+    return "completed";
+  }
+  if (["failed", "error", "cancelled", "canceled", "expired", "fail", "failure", "timeout", "timed_out", "rejected"].includes(
+    status
+  )) {
+    return "failed";
+  }
+  if (["processing", "in_progress", "running", "generating"].includes(status)) {
+    return "processing";
+  }
+  return "queued";
+}
+function extractNovaiRawStatus(payload) {
+  const p = asRecord(payload);
+  if (!p) return "";
+  const data = asRecord(p.data);
+  const candidates = [p.status, p.task_status, p.state, data?.status, data?.task_status, data?.state];
+  for (const c of candidates) {
+    if (typeof c === "string" && c.trim()) return c.trim();
+  }
+  return "";
+}
+function resolveNovaiPoll(payload) {
+  const rawStatus = extractNovaiRawStatus(payload);
+  let mappedStatus = mapRemoteStatus(rawStatus);
+  const extracted = extractNovaiVideoUrl(payload);
+  const videoUrl = extracted && isSafePublicHttpsUrl(extracted) ? extracted : null;
+  if (videoUrl && mappedStatus !== "failed") {
+    mappedStatus = "completed";
+  }
+  return { rawStatus, mappedStatus, videoUrl, hasVideoUrl: Boolean(videoUrl) };
+}
+function isSafePublicHttpsUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "https:") return false;
+    const host = parsed.hostname.toLowerCase();
+    if (!host || host === "localhost" || host === "::1" || host === "[::1]") return false;
+    if (host.endsWith(".local") || host.endsWith(".internal")) return false;
+    if (/^127\./.test(host) || /^10\./.test(host) || /^192\.168\./.test(host) || /^169\.254\./.test(host)) {
+      return false;
+    }
+    const m172 = host.match(/^172\.(\d+)\./);
+    if (m172) {
+      const second = Number(m172[1]);
+      if (second >= 16 && second <= 31) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+function validateUserEmailHeader(raw) {
+  if (typeof raw !== "string") return null;
+  const normalized = normalizeEmail(raw);
+  return isValidEmail(normalized) ? normalized : null;
+}
+
 // server.ts
 var __filename = fileURLToPath(import.meta.url);
 var __dirname = path.dirname(__filename);
@@ -105,6 +259,14 @@ function getActiveMuseConfig() {
     return { provider: "openrouter", apiKey: openRouterKey, model: "meta/muse-video-2" };
   }
   return null;
+}
+function getServerNovaiKey() {
+  return (process.env.NOVAI_API_KEY || "").trim();
+}
+function resolveNovaiKey(req) {
+  const userKey = (req.header("x-novai-api-key") || "").trim();
+  if (userKey) return userKey;
+  return getServerNovaiKey();
 }
 function getGeminiClient() {
   const apiKey = (process.env.GEMINI_API_KEY || "").trim();
@@ -144,20 +306,10 @@ function clampDuration(raw) {
   if (!Number.isFinite(num)) return 10;
   return Math.min(MAX_DURATION_SEC, Math.max(MIN_DURATION_SEC, Math.round(num)));
 }
-function mapRemoteStatus(rawStatus) {
-  const status = typeof rawStatus === "string" ? rawStatus.toLowerCase() : "";
-  if (status === "completed" || status === "succeeded" || status === "done" || status === "ready") {
-    return "completed";
-  }
-  if (status === "failed" || status === "error" || status === "cancelled" || status === "canceled" || status === "expired") {
-    return "failed";
-  }
-  if (status === "processing" || status === "in_progress" || status === "running" || status === "generating") {
-    return "processing";
-  }
-  return "queued";
-}
 function isAllowedVideoUrl(rawUrl, provider) {
+  if (provider === "novai") {
+    return isSafePublicHttpsUrl(rawUrl);
+  }
   try {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== "https:") return false;
@@ -210,6 +362,9 @@ app.get("/api/config/status", (_req, res) => {
     museConfigured: muse !== null,
     museProvider: muse?.provider ?? null,
     model: muse?.model ?? "muse-video-2.0",
+    novaiConfigured: getServerNovaiKey().length > 0,
+    novaiModel: NOVAI_DEFAULT_MODEL,
+    novaiSignupUrl: NOVAI_SIGNUP_URL,
     resolution: "720p",
     size: "720x1280",
     aspectRatio: "9:16",
@@ -219,17 +374,32 @@ app.get("/api/config/status", (_req, res) => {
     hasPromptHelper
   });
 });
+app.post("/api/auth/session", (req, res) => {
+  const body = req.body ?? {};
+  const email = validateUserEmailHeader(body.email);
+  if (!email) {
+    res.status(400).json({ error: "Sila masukkan alamat emel yang sah." });
+    return;
+  }
+  const name = typeof body.name === "string" ? body.name.trim().slice(0, 80) : "";
+  res.json({
+    ok: true,
+    email,
+    name,
+    dateKey: getMytDateKey()
+  });
+});
 app.post("/api/videos", async (req, res) => {
   try {
-    const muse = getActiveMuseConfig();
-    if (!muse) {
-      res.status(503).json({
-        code: "MISSING_MUSE_KEY",
-        error: "Kunci API Muse AI belum ditetapkan di pelayan. Sila tambah META_API_KEY (Meta Model API untuk Muse Video 2.0) atau OPENROUTER_API_KEY di panel Settings > Secrets."
+    const body = req.body ?? {};
+    const userEmail = validateUserEmailHeader(req.header("x-user-email") || body.userEmail);
+    if (!userEmail) {
+      res.status(401).json({
+        code: "AUTH_REQUIRED",
+        error: "Sila log masuk dengan emel untuk menjana video."
       });
       return;
     }
-    const body = req.body;
     const prompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
     if (!prompt || prompt.length < 3) {
       res.status(400).json({ error: "Sila masukkan prompt pergerakan sekurang-kurangnya 3 aksara." });
@@ -237,6 +407,84 @@ app.post("/api/videos", async (req, res) => {
     }
     if (prompt.length > 4e3) {
       res.status(400).json({ error: "Prompt melebihi had maksimum 4,000 aksara." });
+      return;
+    }
+    const requestedProvider = typeof body.provider === "string" ? body.provider.trim().toLowerCase() : "meta";
+    const ratio = resolveRequestedRatio(body);
+    if (requestedProvider === "novai") {
+      const novaiKey = resolveNovaiKey(req);
+      if (!novaiKey) {
+        res.status(400).json({
+          code: "MISSING_NOVAI_KEY",
+          error: "Kunci API NovAI belum dimasukkan. Buka Tetapan API untuk masukkan kunci percuma NovAI anda (daftar percuma dengan emel di aiapi-pro.com/register)."
+        });
+        return;
+      }
+      const novaiPayload = buildNovaiVideoRequest({
+        prompt,
+        duration: body.duration,
+        ratio,
+        model: NOVAI_DEFAULT_MODEL
+      });
+      const upstreamRes = await fetch(`${NOVAI_BASE_URL}/video/generations`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${novaiKey}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify(novaiPayload)
+      });
+      const upstreamJson = await upstreamRes.json().catch(() => null);
+      if (!upstreamRes.ok) {
+        const message = extractUpstreamError(
+          upstreamJson,
+          `Ralat NovAI API (HTTP ${upstreamRes.status}).`
+        );
+        res.status(upstreamRes.status >= 400 && upstreamRes.status < 600 ? upstreamRes.status : 502).json({
+          error: message,
+          code: "UPSTREAM_ERROR"
+        });
+        return;
+      }
+      const remoteId2 = typeof upstreamJson?.id === "string" ? upstreamJson.id : "";
+      const created = resolveNovaiPoll(upstreamJson);
+      const rawStatus2 = created.rawStatus || "queued";
+      if (!remoteId2) {
+        res.status(502).json({ error: "Pelayan NovAI tidak memulangkan ID tugasan video yang sah." });
+        return;
+      }
+      const localId2 = `novai:${crypto.randomUUID()}`;
+      const immediateUrl = created.videoUrl;
+      console.log(
+        `[video-create] job=${localId2} provider=novai rawStatus=${JSON.stringify(rawStatus2)} videoUrl=${immediateUrl ? "yes" : "no"}`
+      );
+      jobStore.set(localId2, {
+        localId: localId2,
+        provider: "novai",
+        remoteId: remoteId2,
+        model: NOVAI_DEFAULT_MODEL,
+        createdAt: Date.now(),
+        signedDownloadUrl: immediateUrl ?? void 0
+      });
+      pruneJobStore();
+      res.status(202).json({
+        id: localId2,
+        provider: "novai",
+        model: NOVAI_DEFAULT_MODEL,
+        status: created.mappedStatus,
+        duration: clampNovaiDuration(body.duration),
+        resolution: "720p",
+        aspectRatio: ratio,
+        imageCount: collectSlotImageDataUrls(body).length
+      });
+      return;
+    }
+    const muse = getActiveMuseConfig();
+    if (!muse) {
+      res.status(503).json({
+        code: "MISSING_MUSE_KEY",
+        error: "Kunci API Muse AI belum ditetapkan di pelayan. Sila tambah META_API_KEY (Meta Model API untuk Muse Video 2.0) atau OPENROUTER_API_KEY di panel Settings > Secrets."
+      });
       return;
     }
     const rawImages = collectSlotImageDataUrls(body);
@@ -260,7 +508,6 @@ app.post("/api/videos", async (req, res) => {
       parsedImages.push(parsed);
     }
     const duration = clampDuration(body.duration);
-    const ratio = resolveRequestedRatio(body);
     let remoteId = "";
     let rawStatus = "queued";
     if (muse.provider === "meta") {
@@ -346,6 +593,7 @@ app.post("/api/videos", async (req, res) => {
       localId,
       provider: muse.provider,
       remoteId,
+      model: muse.model,
       createdAt: Date.now()
     });
     pruneJobStore();
@@ -368,7 +616,69 @@ app.get("/api/videos/:id", async (req, res) => {
   const localId = req.params.id;
   const job = jobStore.get(localId);
   if (!job) {
-    res.status(404).json({ error: "Tugasan video tidak ditemui atau telah tamat tempoh." });
+    console.log(`[video-poll] job=${localId.slice(0, 48)} not found (server restarted or job expired)`);
+    res.status(404).json({
+      code: "JOB_NOT_FOUND",
+      error: "Tugasan video tidak ditemui. Pelayan mungkin telah dimulakan semula. Sila jana semula."
+    });
+    return;
+  }
+  if (job.provider === "novai") {
+    const novaiKey = resolveNovaiKey(req);
+    if (!novaiKey) {
+      res.status(400).json({
+        code: "MISSING_NOVAI_KEY",
+        error: "Kunci API NovAI diperlukan untuk menyemak status video."
+      });
+      return;
+    }
+    try {
+      const baseStatusUrl = `${NOVAI_BASE_URL}/video/generations/${encodeURIComponent(job.remoteId)}`;
+      let upstreamRes = await fetch(baseStatusUrl, {
+        headers: { Authorization: `Bearer ${novaiKey}` }
+      });
+      let payload = await upstreamRes.json().catch(() => null);
+      if (upstreamRes.status === 400 || upstreamRes.status === 404) {
+        const retryRes = await fetch(`${baseStatusUrl}?model=${encodeURIComponent(job.model)}`, {
+          headers: { Authorization: `Bearer ${novaiKey}` }
+        });
+        const retryPayload = await retryRes.json().catch(() => null);
+        if (retryRes.ok || upstreamRes.status === 404) {
+          upstreamRes = retryRes;
+          payload = retryPayload;
+        }
+      }
+      if (!upstreamRes.ok) {
+        console.log(
+          `[video-poll] job=${localId} provider=novai upstreamHttp=${upstreamRes.status} rawStatus=${JSON.stringify(extractNovaiRawStatus(payload))}`
+        );
+        res.status(upstreamRes.status >= 400 && upstreamRes.status < 600 ? upstreamRes.status : 502).json({
+          error: extractUpstreamError(payload, `Gagal menyemak status video NovAI (HTTP ${upstreamRes.status}).`)
+        });
+        return;
+      }
+      const resolved = resolveNovaiPoll(payload);
+      const mappedStatus = resolved.mappedStatus;
+      const progress = typeof payload?.progress === "number" ? Math.min(100, Math.max(0, payload.progress)) : void 0;
+      console.log(
+        `[video-poll] job=${localId} provider=novai rawStatus=${JSON.stringify(resolved.rawStatus)} mapped=${mappedStatus} videoUrl=${resolved.hasVideoUrl ? "yes" : "no"} ageSec=${Math.round((Date.now() - job.createdAt) / 1e3)}`
+      );
+      if (mappedStatus === "completed" && resolved.videoUrl) {
+        job.signedDownloadUrl = resolved.videoUrl;
+      }
+      const errorMessage = mappedStatus === "failed" ? extractUpstreamError(payload, "Penjanaan video gagal di pelayan NovAI.") : void 0;
+      const clientStatus = mappedStatus === "completed" && !job.signedDownloadUrl ? "processing" : mappedStatus;
+      res.json({
+        id: localId,
+        status: clientStatus,
+        progress,
+        error: errorMessage,
+        videoUrl: clientStatus === "completed" ? `/api/videos/${encodeURIComponent(localId)}/content` : void 0
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : "Ralat rangkaian semasa menyemak status NovAI.";
+      res.status(502).json({ error: message });
+    }
     return;
   }
   const muse = getActiveMuseConfig();
@@ -420,6 +730,29 @@ app.get("/api/videos/:id/content", async (req, res) => {
   const job = jobStore.get(localId);
   if (!job) {
     res.status(404).json({ error: "Video tidak ditemui." });
+    return;
+  }
+  if (job.provider === "novai") {
+    if (!job.signedDownloadUrl || !isSafePublicHttpsUrl(job.signedDownloadUrl)) {
+      res.status(404).json({ error: "Fail video NovAI belum tersedia." });
+      return;
+    }
+    try {
+      const upstreamRes = await fetch(job.signedDownloadUrl);
+      if (!upstreamRes.ok) {
+        res.status(upstreamRes.status).json({ error: "Gagal memuat turun fail video daripada NovAI." });
+        return;
+      }
+      const contentType = upstreamRes.headers.get("content-type") || "video/mp4";
+      const buffer = Buffer.from(await upstreamRes.arrayBuffer());
+      res.setHeader("Content-Type", contentType);
+      res.setHeader("Content-Length", String(buffer.length));
+      res.setHeader("Cache-Control", "private, max-age=3600");
+      res.setHeader("Content-Disposition", `inline; filename="novai-video-${localId.slice(-8)}.mp4"`);
+      res.send(buffer);
+    } catch {
+      res.status(502).json({ error: "Gagal memindahkan fail video NovAI." });
+    }
     return;
   }
   const muse = getActiveMuseConfig();
