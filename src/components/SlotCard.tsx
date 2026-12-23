@@ -3,7 +3,9 @@ import type { ChangeEvent, DragEvent } from "react";
 import {
   AlertCircle,
   CheckCircle2,
+  Copy,
   Download,
+  ExternalLink,
   ImagePlus,
   Loader2,
   Minus,
@@ -16,7 +18,8 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import type { VideoSlot } from "../types";
+import type { AspectRatio, VideoModelId, VideoSlot } from "../types";
+import { ASPECT_RATIOS, MODEL_GROUPS, getVideoModel } from "../utils/models";
 import {
   MAX_DURATION_SEC,
   MAX_IMAGES_PER_SLOT,
@@ -39,8 +42,11 @@ interface SlotCardProps {
   onOpenSamplePicker: (slotId: string) => void;
   onPromptChange: (slotId: string, prompt: string) => void;
   onDurationChange: (slotId: string, duration: number) => void;
+  onModelChange: (slotId: string, modelId: VideoModelId) => void;
+  onAspectRatioChange: (slotId: string, ratio: AspectRatio) => void;
   onEnhancePrompt: (slotId: string) => void;
   onGenerateSlot: (slotId: string) => void;
+  onLaunchHub: (slotId: string) => void;
   onCancelSlot: (slotId: string) => void;
 }
 
@@ -53,8 +59,11 @@ export function SlotCard({
   onOpenSamplePicker,
   onPromptChange,
   onDurationChange,
+  onModelChange,
+  onAspectRatioChange,
   onEnhancePrompt,
   onGenerateSlot,
+  onLaunchHub,
   onCancelSlot,
 }: SlotCardProps) {
   const addInputRef = useRef<HTMLInputElement>(null);
@@ -78,7 +87,10 @@ export function SlotCard({
   const isFailed = slot.status === "failed";
   const hasImage = imageCount > 0;
   const canAddMore = imageCount < MAX_IMAGES_PER_SLOT && !isGenerating;
-  const canGenerate = hasImage && slot.prompt.trim().length >= 3 && !isGenerating;
+  const activeModel = getVideoModel(slot.modelId);
+  const isHubModel = activeModel.mode === "hub";
+  const hasPrompt = slot.prompt.trim().length >= 3;
+  const canGenerate = (!activeModel.requiresImage || hasImage) && hasPrompt && !isGenerating;
 
   const slotLabel = `Slot ${String(slot.slotNumber).padStart(2, "0")}`;
 
@@ -108,6 +120,18 @@ export function SlotCard({
     const file = event.target.files?.[0];
     event.target.value = "";
     if (file) onReplaceImage(slot.id, replaceIndexRef.current, file);
+  };
+
+  const handleDownloadSlotImages = () => {
+    images.forEach((img, idx) => {
+      const a = document.createElement("a");
+      a.href = img.dataUrl;
+      const safeName = img.name ? img.name.replace(/[^a-zA-Z0-9._-]/g, "_") : `slot-${slot.slotNumber}-img-${idx + 1}.jpg`;
+      a.download = safeName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    });
   };
 
   const handleDrop = (event: DragEvent<HTMLDivElement>) => {
@@ -405,6 +429,69 @@ export function SlotCard({
         </div>
       )}
 
+            {/* Model / Platform selector */}
+      <div className="mb-3">
+        <div className="mb-1 flex items-center justify-between gap-2">
+          <label htmlFor={`model-${slot.id}`} className="text-xs font-medium text-[#D1D5DB]">
+            Model / Platform
+          </label>
+          <span
+            className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+              activeModel.category === "api-free"
+                ? "bg-[#22C55E]/15 text-[#86EFAC]"
+                : activeModel.category === "hub-free"
+                  ? "bg-[#E5A93C]/15 text-[#FDE68A]"
+                  : "bg-white/[0.08] text-[#D1D5DB]"
+            }`}
+          >
+            {activeModel.quotaBadge}
+          </span>
+        </div>
+        <select
+          id={`model-${slot.id}`}
+          disabled={isGenerating}
+          value={slot.modelId}
+          onChange={(e) => onModelChange(slot.id, e.target.value as VideoModelId)}
+          className="w-full rounded-lg border border-white/[0.12] bg-[#0D0E11] px-2.5 py-2 text-xs text-[#F3F4F6] focus:border-[#E5A93C] focus:outline-none disabled:opacity-60"
+        >
+          {MODEL_GROUPS.map((group) => (
+            <optgroup key={group.category} label={group.label} className="bg-[#15171C] text-[#F3F4F6]">
+              {group.models.map((m) => (
+                <option key={m.id} value={m.id} className="bg-[#15171C] text-[#F3F4F6]">
+                  {m.label}
+                </option>
+              ))}
+            </optgroup>
+          ))}
+        </select>
+        <p className="mt-1 text-[11px] leading-snug text-[#9CA3AF]">{activeModel.description}</p>
+      </div>
+
+      {/* Aspect ratio selector */}
+      <div className="mb-3 flex items-center justify-between gap-2">
+        <span className="text-xs font-medium text-[#D1D5DB]">Nisbah</span>
+        <div className="flex items-center gap-1" role="group" aria-label={`Nisbah ${slotLabel}`}>
+          {ASPECT_RATIOS.map((r) => {
+            const selected = slot.aspectRatio === r;
+            return (
+              <button
+                key={r}
+                type="button"
+                disabled={isGenerating}
+                onClick={() => onAspectRatioChange(slot.id, r)}
+                className={`rounded-md px-2 py-1 font-mono text-[11px] font-medium transition-colors ${
+                  selected
+                    ? "bg-[#E5A93C] text-[#0D0E11]"
+                    : "border border-white/[0.1] bg-[#0D0E11] text-[#9CA3AF] hover:text-[#F3F4F6]"
+                }`}
+              >
+                {r}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
       {/* Prompt input + enhancer */}
       <div className="mb-3">
         <div className="mb-1.5 flex items-center justify-between gap-2">
@@ -520,6 +607,29 @@ export function SlotCard({
               <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
           </div>
+        ) : isHubModel ? (
+          <div className="space-y-2">
+            <button
+              type="button"
+              onClick={() => onLaunchHub(slot.id)}
+              disabled={!hasPrompt}
+              className="flex min-h-10 w-full items-center justify-center gap-1.5 rounded-lg bg-[#E5A93C] px-3 py-2 text-xs font-semibold text-[#0D0E11] transition-colors hover:bg-[#F0B954] disabled:cursor-not-allowed disabled:bg-white/[0.06] disabled:text-[#6B7280] focus-visible:outline-2 focus-visible:outline-[#E5A93C]"
+            >
+              <Copy className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span className="truncate">Salin Prompt &amp; Buka {activeModel.platformName}</span>
+              <ExternalLink className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            </button>
+            {hasImage && (
+              <button
+                type="button"
+                onClick={handleDownloadSlotImages}
+                className="flex min-h-8 w-full items-center justify-center gap-1.5 rounded-lg border border-white/[0.12] bg-[#0D0E11] px-3 py-1.5 text-[11px] font-medium text-[#D1D5DB] transition-colors hover:border-white/[0.24] hover:text-[#F3F4F6]"
+              >
+                <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Muat Turun Gambar ({imageCount})</span>
+              </button>
+            )}
+          </div>
         ) : (
           <button
             type="button"
@@ -533,7 +643,11 @@ export function SlotCard({
                 <span>Cuba semula {slotLabel}</span>
               </>
             ) : (
-              <span>Jana {slotLabel}</span>
+              <span>
+                {activeModel.apiProvider === "novai"
+                  ? `Jana Percuma (${slotLabel})`
+                  : `Jana ${slotLabel}`}
+              </span>
             )}
           </button>
         )}

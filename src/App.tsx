@@ -6,8 +6,29 @@ import { SlotCard } from "./components/SlotCard";
 import { SamplePickerModal } from "./components/SamplePickerModal";
 import { HistoryView } from "./components/HistoryView";
 import { PromptGuideView } from "./components/PromptGuideView";
+import { LoginModal } from "./components/LoginModal";
+import { CreditsDrawer } from "./components/CreditsDrawer";
+import { ApiSettingsModal } from "./components/ApiSettingsModal";
+import {
+  createFreshCreditState,
+  ensureTodayLedger,
+  getRemainingCredits,
+  loadCreditsForEmail,
+  loadNovaiApiKey,
+  loadUserProfile,
+  recordCreditUsage,
+  saveCreditsForEmail,
+  saveNovaiApiKey,
+  saveUserProfile,
+} from "./utils/credits";
+import {
+  DEFAULT_MODEL_ID,
+  MODEL_GROUPS,
+  buildHubPromptText,
+  getVideoModel,
+} from "./utils/models";
 import { SAMPLE_PHOTOS } from "./data/samples";
-import type { AppView, HistoryEntry, SamplePhoto, ServerConfig, SlotImage, VideoSlot } from "./types";
+import type { AppView, AspectRatio, CreditBucketId, DailyCreditState, HistoryEntry, SamplePhoto, ServerConfig, SlotImage, UserProfile, VideoModelId, VideoSlot } from "./types";
 import {
   DEFAULT_DURATION_SEC,
   MAX_DURATION_SEC,
@@ -137,6 +158,17 @@ export default function App() {
   const [toast, setToast] = useState<{ type: "info" | "error"; text: string } | null>(null);
   const [samplePickerSlotId, setSamplePickerSlotId] = useState<string | null>(null);
   const [samplePickerOpen, setSamplePickerOpen] = useState(false);
+  const [user, setUser] = useState<UserProfile | null>(() => loadUserProfile());
+  const [credits, setCredits] = useState<DailyCreditState>(() => {
+    const existingUser = loadUserProfile();
+    return existingUser ? loadCreditsForEmail(existingUser.email) : createFreshCreditState();
+  });
+  const [novaiApiKey, setNovaiApiKey] = useState<string>(() => loadNovaiApiKey());
+  const [syncModelId, setSyncModelId] = useState<VideoModelId>(DEFAULT_MODEL_ID);
+  const [loginModalOpen, setLoginModalOpen] = useState(false);
+  const [loginReason, setLoginReason] = useState<string | null>(null);
+  const [creditsDrawerOpen, setCreditsDrawerOpen] = useState(false);
+  const [apiSettingsOpen, setApiSettingsOpen] = useState(false);
 
   const batchInputRef = useRef<HTMLInputElement>(null);
   const abortControllersRef = useRef<Map<string, AbortController>>(new Map());
@@ -154,6 +186,26 @@ export default function App() {
       // Ignore storage quota issues quietly
     }
   }, [history]);
+
+  useEffect(() => {
+    if (user) {
+      const synced = ensureTodayLedger(credits);
+      if (synced.dateKey !== credits.dateKey) {
+        setCredits(synced);
+      }
+      saveCreditsForEmail(user.email, synced);
+    }
+  }, [credits, user]);
+
+  useEffect(() => {
+    const interval = window.setInterval(() => {
+      setCredits((prev) => {
+        const next = ensureTodayLedger(prev);
+        return next.dateKey !== prev.dateKey ? next : prev;
+      });
+    }, 60_000);
+    return () => window.clearInterval(interval);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -503,13 +555,167 @@ export default function App() {
     [showToast]
   );
 
+  const handleLogin = useCallback(
+    (email: string, name: string) => {
+      const profile: UserProfile = { email, name, loggedInAt: Date.now() };
+      saveUserProfile(profile);
+      setUser(profile);
+      const userCredits = loadCreditsForEmail(email);
+      setCredits(userCredits);
+      setLoginModalOpen(false);
+      setLoginReason(null);
+      void fetch("/api/auth/session", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email, name }),
+      }).catch(() => {});
+      showToast(`Log masuk berjaya sebagai ${name || email}. Kredit harian diaktifkan.`, "info");
+    },
+    [showToast]
+  );
+
+  const handleLogout = useCallback(() => {
+    saveUserProfile(null);
+    setUser(null);
+    setCredits(createFreshCreditState());
+    showToast("Anda telah log keluar.", "info");
+  }, [showToast]);
+
+  const handleResetDailyCredits = useCallback(() => {
+    const fresh = createFreshCreditState();
+    setCredits(fresh);
+    if (user) {
+      saveCreditsForEmail(user.email, fresh);
+    }
+    showToast("Penjejak kredit harian telah ditetapkan semula.", "info");
+  }, [showToast, user]);
+
+  const handleSaveNovaiKey = useCallback(
+    (key: string) => {
+      saveNovaiApiKey(key);
+      setNovaiApiKey(key);
+      showToast(
+        key ? "Kunci API NovAI peribadi disimpan pada peranti ini." : "Kunci API NovAI peribadi dipadam.",
+        "info"
+      );
+    },
+    [showToast]
+  );
+
+  const deductCredit = useCallback(
+    (bucket: CreditBucketId | null, cost: number) => {
+      if (!bucket) return;
+      setCredits((prev) => {
+        const next = recordCreditUsage(prev, bucket, cost);
+        if (user) saveCreditsForEmail(user.email, next);
+        return next;
+      });
+    },
+    [user]
+  );
+
+  const handleModelChange = useCallback((slotId: string, modelId: VideoModelId) => {
+    setSlots((prev) =>
+      prev.map((slot) => (slot.id === slotId ? { ...slot, modelId, errorMessage: null, errorCode: null } : slot))
+    );
+  }, []);
+
+  const handleAspectRatioChange = useCallback((slotId: string, aspectRatio: AspectRatio) => {
+    setSlots((prev) => prev.map((slot) => (slot.id === slotId ? { ...slot, aspectRatio } : slot)));
+  }, []);
+
+  const handleApplySyncModel = useCallback(() => {
+    const model = getVideoModel(syncModelId);
+    setSlots((prev) =>
+      prev.map((slot) =>
+        slot.status === "queued" || slot.status === "processing"
+          ? slot
+          : { ...slot, modelId: syncModelId, errorMessage: null, errorCode: null }
+      )
+    );
+    showToast(`Semua slot diselaraskan kepada ${model.shortLabel}.`, "info");
+  }, [showToast, syncModelId]);
+
+  const handleLaunchHub = useCallback(
+    async (slotId: string) => {
+      if (!user) {
+        setLoginReason("Sila log masuk dengan emel untuk menjana video dan menjejak kredit harian.");
+        setLoginModalOpen(true);
+        return;
+      }
+      const slot = slotsRef.current.find((s) => s.id === slotId);
+      if (!slot) return;
+      const model = getVideoModel(slot.modelId);
+      if (!model.hubUrl) return;
+      if (slot.prompt.trim().length < 3) {
+        showToast("Sila tulis prompt pergerakan sekurang-kurangnya 3 aksara dahulu.", "error");
+        return;
+      }
+
+      const images = getSlotImages(slot);
+      const textToCopy = buildHubPromptText({
+        prompt: slot.prompt,
+        model,
+        duration: slot.duration,
+        aspectRatio: slot.aspectRatio,
+        imageCount: images.length,
+      });
+
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(textToCopy);
+        } else {
+          const ta = document.createElement("textarea");
+          ta.value = textToCopy;
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand("copy");
+          ta.remove();
+        }
+      } catch {
+        // Ignore clipboard errors in restricted browsers
+      }
+
+      deductCredit(model.creditBucket, model.creditCost);
+      appendHistory({
+        slotNumber: slot.slotNumber,
+        imageName: slot.imageName || `Slot ${slot.slotNumber}`,
+        thumbnailUrl: slot.imageDataUrl || "",
+        prompt: slot.prompt.trim(),
+        duration: slot.duration,
+        resolution: "720p",
+        aspectRatio: slot.aspectRatio,
+        status: "completed",
+        videoUrl: null,
+        errorMessage: null,
+        provider: "hub",
+        modelLabel: model.shortLabel,
+      });
+
+      showToast(
+        `Prompt disalin! Muat naik gambar & tampal prompt di ${model.platformName}.`,
+        "info"
+      );
+      window.open(model.hubUrl, "_blank", "noopener,noreferrer");
+    },
+    [appendHistory, deductCredit, showToast, user]
+  );
+
   const pollSlotStatus = useCallback(
-    async (slotId: string, jobId: string, snapshotMeta: { slotNumber: number; imageName: string; thumbnailUrl: string; prompt: string; duration: number; provider: "meta" | "openrouter" | "unconfigured" }) => {
+    async (slotId: string, jobId: string, snapshotMeta: { slotNumber: number; imageName: string; thumbnailUrl: string; prompt: string; duration: number; aspectRatio: AspectRatio; modelLabel: string; provider: "meta" | "openrouter" | "novai" | "unconfigured" }) => {
       const ctrl = abortControllersRef.current.get(slotId);
       if (!ctrl || ctrl.signal.aborted) return;
 
       try {
+        const pollHeaders: Record<string, string> = {};
+        if (user?.email) pollHeaders["x-user-email"] = user.email;
+        if (snapshotMeta.provider === "novai" && novaiApiKey) {
+          pollHeaders["x-novai-api-key"] = novaiApiKey;
+        }
         const res = await fetch(`/api/videos/${encodeURIComponent(jobId)}`, {
+          headers: pollHeaders,
           signal: ctrl.signal,
         });
         const data = (await res.json().catch(() => ({}))) as {
@@ -625,13 +831,25 @@ export default function App() {
         );
       }
     },
-    [appendHistory, clearSlotTimers, showToast]
+    [appendHistory, clearSlotTimers, novaiApiKey, showToast, user?.email]
   );
 
   const generateSlot = useCallback(
     async (slotId: string) => {
+      if (!user) {
+        setLoginReason("Sila log masuk dengan emel untuk menjana video.");
+        setLoginModalOpen(true);
+        return;
+      }
+
       const slot = slotsRef.current.find((s) => s.id === slotId);
       if (!slot) return;
+
+      const activeModel = getVideoModel(slot.modelId);
+      if (activeModel.mode === "hub") {
+        await handleLaunchHub(slotId);
+        return;
+      }
 
       const check = validateSlotForGeneration(slot);
       if (!check.valid) {
@@ -643,6 +861,16 @@ export default function App() {
           )
         );
         showToast(check.error || "Lengkapkan maklumat slot terlebih dahulu.", "error");
+        return;
+      }
+
+      const isNovai = activeModel.apiProvider === "novai";
+      if (isNovai && !novaiApiKey && !serverConfig?.novaiConfigured) {
+        setApiSettingsOpen(true);
+        showToast(
+          "Masukkan kunci API percuma NovAI anda dahulu di Tetapan API (daftar percuma dengan emel di aiapi-pro.com/register).",
+          "info"
+        );
         return;
       }
 
@@ -675,38 +903,62 @@ export default function App() {
         thumbnailUrl: slot.imageDataUrl || "",
         prompt: slot.prompt.trim(),
         duration: clampDuration(slot.duration),
-        provider: (serverConfig?.museProvider ?? "unconfigured") as "meta" | "openrouter" | "unconfigured",
+        aspectRatio: slot.aspectRatio,
+        modelLabel: activeModel.shortLabel,
+        provider: (isNovai ? "novai" : (serverConfig?.museProvider ?? "unconfigured")) as
+          | "meta"
+          | "openrouter"
+          | "novai"
+          | "unconfigured",
       };
 
       try {
-        const imageDataUrls = await Promise.all(
-          getSlotImages(slot).map((img) => resolveImageAsDataUrl(img.dataUrl))
-        );
+        const slotImages = getSlotImages(slot);
+        const imageDataUrls =
+          slotImages.length > 0
+            ? await Promise.all(slotImages.map((img) => resolveImageAsDataUrl(img.dataUrl)))
+            : [];
+
+        const reqHeaders: Record<string, string> = {
+          "Content-Type": "application/json",
+          "x-user-email": user.email,
+        };
+        if (isNovai && novaiApiKey) {
+          reqHeaders["x-novai-api-key"] = novaiApiKey;
+        }
+
         const res = await fetch("/api/videos", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: reqHeaders,
           signal: ctrl.signal,
           body: JSON.stringify({
+            provider: isNovai ? "novai" : "meta",
             imageDataUrl: imageDataUrls[0],
             imageDataUrls,
             prompt: snapshotMeta.prompt,
             duration: snapshotMeta.duration,
             resolution: "720p",
-            aspectRatio: "9:16",
-            ratio: "9:16",
+            aspectRatio: slot.aspectRatio,
+            ratio: slot.aspectRatio,
           }),
         });
 
         const data = (await res.json().catch(() => ({}))) as {
           id?: string;
           status?: string;
-          provider?: "meta" | "openrouter";
+          provider?: "meta" | "openrouter" | "novai";
           error?: string;
           code?: string;
         };
 
         if (!res.ok || !data.id) {
           const message = data.error || `Gagal memulakan penjanaan video (HTTP ${res.status}).`;
+          if (data.code === "AUTH_REQUIRED") {
+            setLoginReason(message);
+            setLoginModalOpen(true);
+          } else if (data.code === "MISSING_NOVAI_KEY") {
+            setApiSettingsOpen(true);
+          }
           clearSlotTimers(slotId);
           setSlots((prev) =>
             prev.map((s) =>
@@ -727,13 +979,18 @@ export default function App() {
             prompt: snapshotMeta.prompt,
             duration: snapshotMeta.duration,
             resolution: "720p",
-            aspectRatio: "9:16",
+            aspectRatio: snapshotMeta.aspectRatio,
             status: "failed",
             videoUrl: null,
             errorMessage: message,
             provider: snapshotMeta.provider,
+            modelLabel: snapshotMeta.modelLabel,
           });
           return;
+        }
+
+        if (isNovai) {
+          deductCredit("novai", 1);
         }
 
         const nextStatus = parseApiStatus(data.status);
@@ -769,7 +1026,18 @@ export default function App() {
         );
       }
     },
-    [appendHistory, clearSlotTimers, pollSlotStatus, serverConfig?.museProvider, showToast]
+    [
+      appendHistory,
+      clearSlotTimers,
+      deductCredit,
+      handleLaunchHub,
+      novaiApiKey,
+      pollSlotStatus,
+      serverConfig?.museProvider,
+      serverConfig?.novaiConfigured,
+      showToast,
+      user,
+    ]
   );
 
   const handleCancelSlot = useCallback(
@@ -795,14 +1063,19 @@ export default function App() {
   );
 
   const handleGenerateAll = useCallback(() => {
+    if (!user) {
+      setLoginReason("Sila log masuk dengan emel untuk menjana video.");
+      setLoginModalOpen(true);
+      return;
+    }
     const readyIds = getReadySlotIds(slotsRef.current);
     if (readyIds.length === 0) {
-      showToast("Muat naik sekurang-kurangnya satu gambar terlebih dahulu.", "info");
+      showToast("Isi prompt atau muat naik gambar pada slot API terlebih dahulu.", "info");
       return;
     }
     setActiveView("studio");
     void Promise.allSettled(readyIds.map((id) => generateSlot(id)));
-  }, [generateSlot, showToast]);
+  }, [generateSlot, showToast, user]);
 
   const handleApplyTemplate = useCallback(
     (slotNumber: number, prompt: string, duration: number) => {
@@ -821,6 +1094,7 @@ export default function App() {
   );
 
   const readyCount = getReadySlotIds(slots).length;
+  const novaiRemaining = getRemainingCredits(credits, "novai") ?? 10;
   const targetSlotNumber = samplePickerSlotId
     ? slots.find((s) => s.id === samplePickerSlotId)?.slotNumber ?? null
     : null;
@@ -834,6 +1108,16 @@ export default function App() {
         activeCount={activeCount}
         historyCount={history.length}
         onGenerateAll={handleGenerateAll}
+        user={user}
+        novaiRemaining={novaiRemaining}
+        novaiLimit={10}
+        onOpenLogin={() => {
+          setLoginReason(null);
+          setLoginModalOpen(true);
+        }}
+        onLogout={handleLogout}
+        onOpenCredits={() => setCreditsDrawerOpen(true)}
+        onOpenApiSettings={() => setApiSettingsOpen(true)}
       />
 
       <main className="flex-1">
@@ -843,16 +1127,14 @@ export default function App() {
             <div className="mb-4 flex flex-col gap-3 border-b border-white/[0.08] pb-4 lg:flex-row lg:items-end lg:justify-between">
               <div>
                 <h1 className="text-2xl font-bold tracking-tight text-[#F3F4F6] sm:text-3xl">
-                  Tukar gambar menjadi video 9:16
+                  Studio Video AI Percuma &amp; Multi-Model
                 </h1>
                 <p className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-sm text-[#9CA3AF]">
-                  <span>Muse Video 2.0</span>
+                  <span>NovAI Percuma (10/hari)</span>
                   <span aria-hidden="true">·</span>
-                  <span className="font-mono text-xs text-[#D1D5DB] tabular-nums">720×1280 (720p)</span>
+                  <span>5 Platform Web (Flow, Dreamina, PixVerse, Leonardo, Firefly)</span>
                   <span aria-hidden="true">·</span>
-                  <span className="font-mono text-xs text-[#D1D5DB] tabular-nums">8–15 saat</span>
-                  <span aria-hidden="true">·</span>
-                  <span>Sehingga 4 penjanaan serentak</span>
+                  <span>Meta Muse 2.0</span>
                 </p>
               </div>
 
@@ -884,6 +1166,35 @@ export default function App() {
                   <Layers className="h-3.5 w-3.5" aria-hidden="true" />
                   <span>Muat Contoh 9:16</span>
                 </button>
+
+                <div className="flex max-w-full items-center gap-1.5 rounded-lg border border-white/[0.12] bg-[#15171C] p-1">
+                  <label htmlFor="sync-model" className="sr-only">
+                    Model seragam
+                  </label>
+                  <select
+                    id="sync-model"
+                    value={syncModelId}
+                    onChange={(e) => setSyncModelId(e.target.value as VideoModelId)}
+                    className="max-w-[190px] truncate bg-transparent pl-2 pr-1 text-xs text-[#F3F4F6] focus:outline-none sm:max-w-[230px]"
+                  >
+                    {MODEL_GROUPS.map((group) => (
+                      <optgroup key={group.category} label={group.label} className="bg-[#15171C]">
+                        {group.models.map((m) => (
+                          <option key={m.id} value={m.id} className="bg-[#15171C]">
+                            {m.shortLabel}
+                          </option>
+                        ))}
+                      </optgroup>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={handleApplySyncModel}
+                    className="shrink-0 whitespace-nowrap rounded-md bg-white/[0.08] px-2.5 py-1.5 text-xs font-medium text-[#F3F4F6] transition-colors hover:bg-white/[0.14]"
+                  >
+                    Selaraskan Model
+                  </button>
+                </div>
 
                 <div className="flex items-center gap-1.5 rounded-lg border border-white/[0.12] bg-[#15171C] p-1">
                   <label htmlFor="sync-duration" className="sr-only">
@@ -969,8 +1280,11 @@ export default function App() {
                   onOpenSamplePicker={(id) => handleOpenSamplePicker(id)}
                   onPromptChange={handlePromptChange}
                   onDurationChange={handleDurationChange}
+                  onModelChange={handleModelChange}
+                  onAspectRatioChange={handleAspectRatioChange}
                   onEnhancePrompt={handleEnhancePrompt}
                   onGenerateSlot={generateSlot}
+                  onLaunchHub={handleLaunchHub}
                   onCancelSlot={handleCancelSlot}
                 />
               ))}
@@ -994,10 +1308,42 @@ export default function App() {
 
       <footer className="mt-auto border-t border-white/[0.06] py-5">
         <div className="mx-auto flex max-w-[1440px] flex-wrap items-center justify-between gap-2 px-4 text-xs text-[#6B7280] sm:px-6 lg:px-8">
-          <span>Studio Video Muse · Dikuasakan oleh Muse Video 2.0</span>
+          <span>Studio Video Muse · NovAI Percuma · 5 Platform Hub · Meta Muse 2.0</span>
           <span className="font-mono tabular-nums">720p · 9:16 · 8–15s · 4 Slot</span>
         </div>
       </footer>
+
+      <LoginModal
+        open={loginModalOpen}
+        reason={loginReason}
+        onClose={() => {
+          setLoginModalOpen(false);
+          setLoginReason(null);
+        }}
+        onLogin={handleLogin}
+      />
+
+      <CreditsDrawer
+        open={creditsDrawerOpen}
+        user={user}
+        credits={credits}
+        onClose={() => setCreditsDrawerOpen(false)}
+        onResetDaily={handleResetDailyCredits}
+        onOpenLogin={() => {
+          setLoginReason(null);
+          setLoginModalOpen(true);
+        }}
+        onOpenApiSettings={() => setApiSettingsOpen(true)}
+      />
+
+      <ApiSettingsModal
+        open={apiSettingsOpen}
+        serverNovaiConfigured={serverConfig?.novaiConfigured ?? false}
+        serverMuseConfigured={serverConfig?.museConfigured ?? false}
+        savedNovaiKey={novaiApiKey}
+        onSaveNovaiKey={handleSaveNovaiKey}
+        onClose={() => setApiSettingsOpen(false)}
+      />
 
       <SamplePickerModal
         open={samplePickerOpen}

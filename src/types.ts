@@ -2,6 +2,37 @@ export type SlotStatus = "empty" | "ready" | "queued" | "processing" | "complete
 
 export type AppView = "studio" | "history" | "guide";
 
+export type AspectRatio = "9:16" | "16:9" | "1:1";
+
+export type VideoModelId =
+  | "novai-cogvideox"
+  | "google-flow-veo"
+  | "google-flow-omni"
+  | "dreamina"
+  | "pixverse"
+  | "leonardo"
+  | "adobe-firefly"
+  | "meta-muse";
+
+export type CreditBucketId =
+  | "novai"
+  | "google_flow"
+  | "dreamina"
+  | "pixverse"
+  | "leonardo"
+  | "adobe_firefly";
+
+export interface UserProfile {
+  email: string;
+  name: string;
+  loggedInAt: number;
+}
+
+export interface DailyCreditState {
+  dateKey: string;
+  used: Record<CreditBucketId, number>;
+}
+
 export interface SlotImage {
   id: string;
   dataUrl: string;
@@ -18,6 +49,8 @@ export interface VideoSlot {
   images: SlotImage[];
   prompt: string;
   duration: number;
+  modelId: VideoModelId;
+  aspectRatio: AspectRatio;
   status: SlotStatus;
   jobId: string | null;
   videoUrl: string | null;
@@ -37,11 +70,12 @@ export interface HistoryEntry {
   prompt: string;
   duration: number;
   resolution: "720p";
-  aspectRatio: "9:16";
+  aspectRatio: AspectRatio;
   status: "completed" | "failed";
   videoUrl: string | null;
   errorMessage: string | null;
-  provider: "meta" | "openrouter" | "unconfigured";
+  provider: "meta" | "openrouter" | "novai" | "hub" | "unconfigured";
+  modelLabel?: string;
   createdAt: number;
 }
 
@@ -49,6 +83,9 @@ export interface ServerConfig {
   museConfigured: boolean;
   museProvider: "meta" | "openrouter" | null;
   model: string;
+  novaiConfigured: boolean;
+  novaiModel: string;
+  novaiSignupUrl: string;
   resolution: "720p";
   size: "720x1280";
   aspectRatio: "9:16";

@@ -1,4 +1,5 @@
 import type { SlotImage, SlotStatus, VideoSlot } from "../types";
+import { DEFAULT_MODEL_ID, getVideoModel } from "./models";
 
 export const MAX_CONCURRENT_SLOTS = 4;
 export const MIN_DURATION_SEC = 8;
@@ -47,8 +48,9 @@ export function validateImageFile(file: { type: string; size: number }): { valid
 }
 
 export function validateSlotForGeneration(slot: VideoSlot): { valid: boolean; error?: string } {
-  if (!slot.imageDataUrl) {
-    return { valid: false, error: "Sila muat naik gambar terlebih dahulu." };
+  const model = getVideoModel(slot.modelId);
+  if (model.requiresImage && !slot.imageDataUrl) {
+    return { valid: false, error: "Sila muat naik gambar terlebih dahulu untuk model ini." };
   }
   if (slot.prompt.trim().length < 3) {
     return { valid: false, error: "Sila tulis prompt pergerakan sekurang-kurangnya 3 aksara." };
@@ -98,13 +100,19 @@ export function getStatusLabel(status: SlotStatus): string {
 
 export function getReadySlotIds(slots: VideoSlot[]): string[] {
   return slots
-    .filter(
-      (s) =>
-        s.imageDataUrl !== null &&
+    .filter((s) => {
+      const model = getVideoModel(s.modelId);
+      if (model.mode !== "api") return false;
+      const hasRequiredInput = model.requiresImage
+        ? s.imageDataUrl !== null
+        : s.imageDataUrl !== null || s.prompt.trim().length >= 3;
+      return (
+        hasRequiredInput &&
         s.status !== "queued" &&
         s.status !== "processing" &&
         s.status !== "completed"
-    )
+      );
+    })
     .slice(0, MAX_CONCURRENT_SLOTS)
     .map((s) => s.id);
 }
@@ -155,6 +163,8 @@ export function createInitialSlots(): VideoSlot[] {
       images: [],
       prompt: "",
       duration: DEFAULT_DURATION_SEC,
+      modelId: DEFAULT_MODEL_ID,
+      aspectRatio: VIDEO_ASPECT_RATIO,
       status: "empty",
       jobId: null,
       videoUrl: null,

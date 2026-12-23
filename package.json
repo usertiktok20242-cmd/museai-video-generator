@@ -10,7 +10,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/utils/validation.test.ts src/utils/museApi.test.ts"
+    "test": "tsx --test src/utils/validation.test.ts src/utils/museApi.test.ts src/utils/features.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",
