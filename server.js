@@ -6,6 +6,76 @@ import path from "node:path";
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import { GoogleGenAI } from "@google/genai";
+
+// src/utils/museApi.ts
+var MUSE_RATIOS = ["16:9", "9:16", "4:3", "3:4", "1:1", "21:9"];
+var DEFAULT_MUSE_RATIO = "9:16";
+var MAX_IMAGES_PER_SLOT = 3;
+var SIZE_TO_RATIO = {
+  "1280x720": "16:9",
+  "720x1280": "9:16",
+  "960x720": "4:3",
+  "720x960": "3:4",
+  "720x720": "1:1",
+  "960x960": "1:1",
+  "1680x720": "21:9"
+};
+function toMuseRatio(value, fallback = DEFAULT_MUSE_RATIO) {
+  if (typeof value !== "string") return fallback;
+  const normalized = value.trim().toLowerCase().replace(/\s+/g, "").replace(/[×*]/g, "x");
+  if (MUSE_RATIOS.includes(normalized)) return normalized;
+  return SIZE_TO_RATIO[normalized] ?? fallback;
+}
+function resolveRequestedRatio(body) {
+  for (const key of ["ratio", "aspectRatio", "aspect_ratio", "size"]) {
+    const value = body[key];
+    if (typeof value === "string" && value.trim()) {
+      const ratio = toMuseRatio(value, "");
+      if (ratio) return ratio;
+    }
+  }
+  return DEFAULT_MUSE_RATIO;
+}
+function collectSlotImageDataUrls(body) {
+  const collected = [];
+  const push = (value) => {
+    if (typeof value === "string") {
+      if (value.trim()) collected.push(value);
+    } else if (value && typeof value === "object") {
+      const rec = value;
+      if (typeof rec.dataUrl === "string" && rec.dataUrl.trim()) collected.push(rec.dataUrl);
+      else if (typeof rec.imageDataUrl === "string" && rec.imageDataUrl.trim()) collected.push(rec.imageDataUrl);
+    }
+  };
+  if (Array.isArray(body.imageDataUrls)) {
+    for (const item of body.imageDataUrls) push(item);
+  } else if (Array.isArray(body.images)) {
+    for (const item of body.images) push(item);
+  }
+  if (collected.length === 0 && typeof body.imageDataUrl === "string" && body.imageDataUrl.trim()) {
+    collected.push(body.imageDataUrl);
+  }
+  return collected;
+}
+function withReferenceImageTags(prompt, imageCount) {
+  const trimmed = prompt.trim();
+  if (imageCount <= 1 || /@image\d+/i.test(trimmed)) return trimmed;
+  const tags = Array.from({ length: imageCount }, (_, i) => `@Image${i + 1}`);
+  const list = tags.length === 2 ? `${tags[0]} and ${tags[1]}` : `${tags.slice(0, -1).join(", ")} and ${tags[tags.length - 1]}`;
+  return `${trimmed}
+Use the reference images ${list} together; keep the subjects, products and details from each reference consistent.`;
+}
+function buildMetaVideoRequest(input) {
+  return {
+    model: "muse-video-2.0",
+    prompt: withReferenceImageTags(input.prompt, input.referenceImages.length),
+    reference_images: input.referenceImages,
+    duration: input.duration,
+    ratio: toMuseRatio(input.ratio)
+  };
+}
+
+// server.ts
 var __filename = fileURLToPath(import.meta.url);
 var __dirname = path.dirname(__filename);
 var PORT = Number(process.env.PORT || 3e3);
@@ -132,7 +202,7 @@ function extractUpstreamError(payload, fallback) {
   return fallback;
 }
 var app = express();
-app.use(express.json({ limit: "16mb" }));
+app.use(express.json({ limit: "40mb" }));
 app.get("/api/config/status", (_req, res) => {
   const muse = getActiveMuseConfig();
   const hasPromptHelper = getGeminiClient() !== null;
@@ -169,32 +239,46 @@ app.post("/api/videos", async (req, res) => {
       res.status(400).json({ error: "Prompt melebihi had maksimum 4,000 aksara." });
       return;
     }
-    const parsedImage = parseDataUrl(body.imageDataUrl);
-    if (!parsedImage.ok) {
-      res.status(400).json({ error: parsedImage.error });
+    const rawImages = collectSlotImageDataUrls(body);
+    if (rawImages.length === 0) {
+      res.status(400).json({ error: "Sila muat naik sekurang-kurangnya satu gambar untuk slot ini." });
       return;
     }
+    if (rawImages.length > MAX_IMAGES_PER_SLOT) {
+      res.status(400).json({ error: "Maksimum " + MAX_IMAGES_PER_SLOT + " gambar bagi setiap slot." });
+      return;
+    }
+    const parsedImages = [];
+    for (let i = 0; i < rawImages.length; i++) {
+      const parsed = parseDataUrl(rawImages[i]);
+      if (!parsed.ok) {
+        res.status(400).json({
+          error: rawImages.length > 1 ? "Gambar " + (i + 1) + ": " + parsed.error : parsed.error
+        });
+        return;
+      }
+      parsedImages.push(parsed);
+    }
     const duration = clampDuration(body.duration);
+    const ratio = resolveRequestedRatio(body);
     let remoteId = "";
     let rawStatus = "queued";
     if (muse.provider === "meta") {
-      const fileId = await uploadImageToMetaFiles(muse.apiKey, parsedImage.base64, parsedImage.mimeType);
-      const refImage = fileId ? { file_id: fileId } : { url: parsedImage.dataUrl };
+      const referenceImages = await Promise.all(
+        parsedImages.map(async (img) => {
+          const fileId = await uploadImageToMetaFiles(muse.apiKey, img.base64, img.mimeType);
+          return fileId ? { file_id: fileId } : { image_url: img.dataUrl };
+        })
+      );
       const upstreamRes = await fetch("https://api.meta.ai/v1/videos", {
         method: "POST",
         headers: {
           Authorization: `Bearer ${muse.apiKey}`,
           "Content-Type": "application/json"
         },
-        body: JSON.stringify({
-          model: "muse-video-2.0",
-          prompt,
-          size: "720x1280",
-          aspect_ratio: "9:16",
-          seconds: duration,
-          duration,
-          reference_images: [refImage]
-        })
+        body: JSON.stringify(
+          buildMetaVideoRequest({ prompt, duration, ratio, referenceImages })
+        )
       });
       const upstreamJson = await upstreamRes.json().catch(() => null);
       if (!upstreamRes.ok) {
@@ -222,14 +306,20 @@ app.post("/api/videos", async (req, res) => {
           prompt,
           duration,
           resolution: "720p",
-          aspect_ratio: "9:16",
+          aspect_ratio: ratio,
           frame_images: [
             {
               type: "image_url",
-              image_url: { url: parsedImage.dataUrl },
+              image_url: { url: parsedImages[0].dataUrl },
               frame_type: "first_frame"
             }
-          ]
+          ],
+          ...parsedImages.length > 1 ? {
+            input_references: parsedImages.slice(1).map((img) => ({
+              type: "image_url",
+              image_url: { url: img.dataUrl }
+            }))
+          } : {}
         })
       });
       const upstreamJson = await upstreamRes.json().catch(() => null);
@@ -266,7 +356,8 @@ app.post("/api/videos", async (req, res) => {
       status: mapRemoteStatus(rawStatus),
       duration,
       resolution: "720p",
-      aspectRatio: "9:16"
+      aspectRatio: ratio,
+      imageCount: parsedImages.length
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : "Ralat pelayan semasa memulakan penjanaan video.";

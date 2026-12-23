@@ -6,6 +6,13 @@ import path from "node:path";
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import { GoogleGenAI } from "@google/genai";
+import {
+  MAX_IMAGES_PER_SLOT,
+  buildMetaVideoRequest,
+  collectSlotImageDataUrls,
+  resolveRequestedRatio,
+  type MuseReferenceImage,
+} from "./src/utils/museApi";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -163,7 +170,8 @@ function extractUpstreamError(payload: unknown, fallback: string): string {
 }
 
 const app = express();
-app.use(express.json({ limit: "16mb" }));
+// Up to 3 images of 8 MB each per slot (base64 adds ~33%).
+app.use(express.json({ limit: "40mb" }));
 
 app.get("/api/config/status", (_req: Request, res: Response) => {
   const muse = getActiveMuseConfig();
@@ -205,20 +213,41 @@ app.post("/api/videos", async (req: Request, res: Response) => {
       return;
     }
 
-    const parsedImage = parseDataUrl(body.imageDataUrl);
-    if (!parsedImage.ok) {
-      res.status(400).json({ error: parsedImage.error });
+    const rawImages = collectSlotImageDataUrls(body);
+    if (rawImages.length === 0) {
+      res.status(400).json({ error: "Sila muat naik sekurang-kurangnya satu gambar untuk slot ini." });
       return;
+    }
+    if (rawImages.length > MAX_IMAGES_PER_SLOT) {
+      res.status(400).json({ error: "Maksimum " + MAX_IMAGES_PER_SLOT + " gambar bagi setiap slot." });
+      return;
+    }
+    const parsedImages: Array<{ mimeType: string; base64: string; dataUrl: string }> = [];
+    for (let i = 0; i < rawImages.length; i++) {
+      const parsed = parseDataUrl(rawImages[i]);
+      if (!parsed.ok) {
+        res.status(400).json({
+          error: rawImages.length > 1 ? "Gambar " + (i + 1) + ": " + parsed.error : parsed.error,
+        });
+        return;
+      }
+      parsedImages.push(parsed);
     }
 
     const duration = clampDuration(body.duration);
+    const ratio = resolveRequestedRatio(body);
 
     let remoteId = "";
     let rawStatus = "queued";
 
     if (muse.provider === "meta") {
-      const fileId = await uploadImageToMetaFiles(muse.apiKey, parsedImage.base64, parsedImage.mimeType);
-      const refImage = fileId ? { file_id: fileId } : { url: parsedImage.dataUrl };
+      // muse-video-2.0 natively accepts up to 20 reference images, so send every slot image (1-3).
+      const referenceImages: MuseReferenceImage[] = await Promise.all(
+        parsedImages.map(async (img): Promise<MuseReferenceImage> => {
+          const fileId = await uploadImageToMetaFiles(muse.apiKey, img.base64, img.mimeType);
+          return fileId ? { file_id: fileId } : { image_url: img.dataUrl };
+        })
+      );
 
       const upstreamRes = await fetch("https://api.meta.ai/v1/videos", {
         method: "POST",
@@ -226,15 +255,9 @@ app.post("/api/videos", async (req: Request, res: Response) => {
           Authorization: `Bearer ${muse.apiKey}`,
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({
-          model: "muse-video-2.0",
-          prompt,
-          size: "720x1280",
-          aspect_ratio: "9:16",
-          seconds: duration,
-          duration,
-          reference_images: [refImage],
-        }),
+        body: JSON.stringify(
+          buildMetaVideoRequest({ prompt, duration, ratio, referenceImages })
+        ),
       });
 
       const upstreamJson = (await upstreamRes.json().catch(() => null)) as Record<string, unknown> | null;
@@ -264,14 +287,22 @@ app.post("/api/videos", async (req: Request, res: Response) => {
           prompt,
           duration,
           resolution: "720p",
-          aspect_ratio: "9:16",
+          aspect_ratio: ratio,
           frame_images: [
             {
               type: "image_url",
-              image_url: { url: parsedImage.dataUrl },
+              image_url: { url: parsedImages[0].dataUrl },
               frame_type: "first_frame",
             },
           ],
+          ...(parsedImages.length > 1
+            ? {
+                input_references: parsedImages.slice(1).map((img) => ({
+                  type: "image_url",
+                  image_url: { url: img.dataUrl },
+                })),
+              }
+            : {}),
         }),
       });
 
@@ -313,7 +344,8 @@ app.post("/api/videos", async (req: Request, res: Response) => {
       status: mapRemoteStatus(rawStatus),
       duration,
       resolution: "720p",
-      aspectRatio: "9:16",
+      aspectRatio: ratio,
+      imageCount: parsedImages.length,
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : "Ralat pelayan semasa memulakan penjanaan video.";

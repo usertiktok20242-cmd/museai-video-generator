@@ -1,4 +1,4 @@
-import type { SlotStatus, VideoSlot } from "../types";
+import type { SlotImage, SlotStatus, VideoSlot } from "../types";
 
 export const MAX_CONCURRENT_SLOTS = 4;
 export const MIN_DURATION_SEC = 8;
@@ -8,6 +8,7 @@ export const VIDEO_RESOLUTION = "720p" as const;
 export const VIDEO_SIZE_PORTRAIT = "720x1280" as const;
 export const VIDEO_ASPECT_RATIO = "9:16" as const;
 export const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+export const MAX_IMAGES_PER_SLOT = 3;
 export const ALLOWED_IMAGE_MIME_TYPES = ["image/jpeg", "image/png", "image/webp"] as const;
 
 export function clampDuration(value: number): number {
@@ -122,11 +123,9 @@ export function buildMusePayload(
     return {
       model: "muse-video-2.0",
       prompt,
-      size: VIDEO_SIZE_PORTRAIT,
-      aspect_ratio: VIDEO_ASPECT_RATIO,
-      seconds: duration,
+      reference_images: [{ image_url: input.imageDataUrl }],
       duration,
-      reference_images: [{ url: input.imageDataUrl }],
+      ratio: VIDEO_ASPECT_RATIO,
     };
   }
   return {
@@ -153,6 +152,7 @@ export function createInitialSlots(): VideoSlot[] {
       slotNumber,
       imageDataUrl: null,
       imageName: null,
+      images: [],
       prompt: "",
       duration: DEFAULT_DURATION_SEC,
       status: "empty",
@@ -182,6 +182,13 @@ export function mergeUploadedSlots(
         ...next[i],
         imageDataUrl: uploads[uploadIdx].imageDataUrl,
         imageName: uploads[uploadIdx].imageName,
+        images: [
+          {
+            id: next[i].id + "-img-" + uploadIdx + "-" + Date.now(),
+            dataUrl: uploads[uploadIdx].imageDataUrl,
+            name: uploads[uploadIdx].imageName,
+          },
+        ],
         status: "ready",
         videoUrl: null,
         errorMessage: null,
@@ -200,6 +207,13 @@ export function mergeUploadedSlots(
         ...next[i],
         imageDataUrl: uploads[uploadIdx].imageDataUrl,
         imageName: uploads[uploadIdx].imageName,
+        images: [
+          {
+            id: next[i].id + "-img-" + uploadIdx + "-" + Date.now(),
+            dataUrl: uploads[uploadIdx].imageDataUrl,
+            name: uploads[uploadIdx].imageName,
+          },
+        ],
         status: "ready",
         videoUrl: null,
         errorMessage: null,
@@ -213,4 +227,33 @@ export function mergeUploadedSlots(
   }
 
   return next;
+}
+
+/** Return the slot's images (0-3), falling back to the legacy single imageDataUrl. */
+export function getSlotImages(
+  slot: Pick<VideoSlot, "id" | "imageDataUrl" | "imageName"> & { images?: SlotImage[] }
+): SlotImage[] {
+  if (Array.isArray(slot.images) && slot.images.length > 0) {
+    return slot.images.slice(0, MAX_IMAGES_PER_SLOT);
+  }
+  if (slot.imageDataUrl) {
+    return [{ id: slot.id + "-img-primary", dataUrl: slot.imageDataUrl, name: slot.imageName || "Gambar" }];
+  }
+  return [];
+}
+
+/** Return a copy of the slot with its image list replaced (max 3) and legacy fields kept in sync. */
+export function withSlotImages(slot: VideoSlot, images: SlotImage[]): VideoSlot {
+  const trimmed = images.slice(0, MAX_IMAGES_PER_SLOT);
+  return {
+    ...slot,
+    images: trimmed,
+    imageDataUrl: trimmed[0]?.dataUrl ?? null,
+    imageName:
+      trimmed.length === 0
+        ? null
+        : trimmed.length === 1
+          ? trimmed[0].name
+          : trimmed[0].name + " (+" + (trimmed.length - 1) + ")",
+  };
 }

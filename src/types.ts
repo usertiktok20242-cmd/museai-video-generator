@@ -2,11 +2,20 @@ export type SlotStatus = "empty" | "ready" | "queued" | "processing" | "complete
 
 export type AppView = "studio" | "history" | "guide";
 
+export interface SlotImage {
+  id: string;
+  dataUrl: string;
+  name: string;
+}
+
 export interface VideoSlot {
   id: string;
   slotNumber: number;
+  /** First image of the slot (kept for compatibility); null when the slot is empty. */
   imageDataUrl: string | null;
   imageName: string | null;
+  /** All images in this slot, 0 to 3. images[0] mirrors imageDataUrl. */
+  images: SlotImage[];
   prompt: string;
   duration: number;
   status: SlotStatus;

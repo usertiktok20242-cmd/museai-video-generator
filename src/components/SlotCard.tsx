@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ChangeEvent, DragEvent } from "react";
 import {
   AlertCircle,
@@ -14,22 +14,29 @@ import {
   Square,
   Trash2,
   Upload,
+  X,
 } from "lucide-react";
 import type { VideoSlot } from "../types";
 import {
   MAX_DURATION_SEC,
+  MAX_IMAGES_PER_SLOT,
   MIN_DURATION_SEC,
   clampDuration,
   formatElapsed,
+  getSlotImages,
   getStatusLabel,
 } from "../utils/validation";
 
 interface SlotCardProps {
   slot: VideoSlot;
   hasPromptHelper: boolean;
-  onUploadFile: (slotId: string, file: File) => void;
+  /** Add one or more images to the slot (total capped at 3). */
+  onAddImages: (slotId: string, files: File[]) => void;
+  /** Replace the image at the given index with a new file. */
+  onReplaceImage: (slotId: string, imageIndex: number, file: File) => void;
+  /** Remove the image at the given index. */
+  onRemoveImageAt: (slotId: string, imageIndex: number) => void;
   onOpenSamplePicker: (slotId: string) => void;
-  onRemoveImage: (slotId: string) => void;
   onPromptChange: (slotId: string, prompt: string) => void;
   onDurationChange: (slotId: string, duration: number) => void;
   onEnhancePrompt: (slotId: string) => void;
@@ -40,22 +47,37 @@ interface SlotCardProps {
 export function SlotCard({
   slot,
   hasPromptHelper,
-  onUploadFile,
+  onAddImages,
+  onReplaceImage,
+  onRemoveImageAt,
   onOpenSamplePicker,
-  onRemoveImage,
   onPromptChange,
   onDurationChange,
   onEnhancePrompt,
   onGenerateSlot,
   onCancelSlot,
 }: SlotCardProps) {
-  const inputRef = useRef<HTMLInputElement>(null);
+  const addInputRef = useRef<HTMLInputElement>(null);
+  const replaceInputRef = useRef<HTMLInputElement>(null);
+  const replaceIndexRef = useRef<number>(0);
   const [isDragging, setIsDragging] = useState(false);
+  const [previewIndex, setPreviewIndex] = useState(0);
+
+  const images = getSlotImages(slot);
+  const imageCount = images.length;
+
+  useEffect(() => {
+    if (previewIndex > imageCount - 1) setPreviewIndex(Math.max(0, imageCount - 1));
+  }, [imageCount, previewIndex]);
+
+  const safePreviewIndex = Math.min(previewIndex, Math.max(0, imageCount - 1));
+  const previewImage = images[safePreviewIndex] ?? null;
 
   const isGenerating = slot.status === "queued" || slot.status === "processing";
   const isCompleted = slot.status === "completed" && Boolean(slot.videoUrl);
   const isFailed = slot.status === "failed";
-  const hasImage = Boolean(slot.imageDataUrl);
+  const hasImage = imageCount > 0;
+  const canAddMore = imageCount < MAX_IMAGES_PER_SLOT && !isGenerating;
   const canGenerate = hasImage && slot.prompt.trim().length >= 3 && !isGenerating;
 
   const slotLabel = `Slot ${String(slot.slotNumber).padStart(2, "0")}`;
@@ -76,22 +98,24 @@ export function SlotCard({
     }
   })();
 
-  const handleFileChange = (event: ChangeEvent<HTMLInputElement>) => {
-    const file = event.target.files?.[0];
-    if (file) {
-      onUploadFile(slot.id, file);
-    }
+  const handleAddChange = (event: ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(event.target.files ?? []);
     event.target.value = "";
+    if (files.length > 0) onAddImages(slot.id, files);
+  };
+
+  const handleReplaceChange = (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (file) onReplaceImage(slot.id, replaceIndexRef.current, file);
   };
 
   const handleDrop = (event: DragEvent<HTMLDivElement>) => {
     event.preventDefault();
     setIsDragging(false);
     if (isGenerating) return;
-    const file = event.dataTransfer.files?.[0];
-    if (file) {
-      onUploadFile(slot.id, file);
-    }
+    const files = Array.from(event.dataTransfer.files ?? []);
+    if (files.length > 0) onAddImages(slot.id, files);
   };
 
   const handleDragOver = (event: DragEvent<HTMLDivElement>) => {
@@ -103,10 +127,14 @@ export function SlotCard({
     setIsDragging(false);
   };
 
-  const triggerFileInput = () => {
-    if (!isGenerating) {
-      inputRef.current?.click();
-    }
+  const triggerAddInput = () => {
+    if (canAddMore) addInputRef.current?.click();
+  };
+
+  const triggerReplaceInput = (index: number) => {
+    if (isGenerating) return;
+    replaceIndexRef.current = index;
+    replaceInputRef.current?.click();
   };
 
   return (
@@ -116,13 +144,25 @@ export function SlotCard({
       className="flex flex-col rounded-xl border border-white/[0.08] bg-[#15171C] p-4 transition-colors hover:border-white/[0.14]"
     >
       <input
-        ref={inputRef}
+        ref={addInputRef}
+        type="file"
+        multiple
+        accept="image/jpeg,image/png,image/webp"
+        tabIndex={-1}
+        aria-hidden="true"
+        onChange={handleAddChange}
+        className="sr-only"
+        data-testid={`slot-add-input-${slot.slotNumber}`}
+      />
+      <input
+        ref={replaceInputRef}
         type="file"
         accept="image/jpeg,image/png,image/webp"
         tabIndex={-1}
         aria-hidden="true"
-        onChange={handleFileChange}
+        onChange={handleReplaceChange}
         className="sr-only"
+        data-testid={`slot-replace-input-${slot.slotNumber}`}
       />
 
       {/* Slot header: clean unboxed metadata */}
@@ -134,9 +174,19 @@ export function SlotCard({
           </span>
           <span className={`font-medium ${statusColorClass}`}>{getStatusLabel(slot.status)}</span>
         </div>
-        <span className="font-mono text-xs text-[#9CA3AF] tabular-nums">
-          {slot.duration}s · 9:16
-        </span>
+        <div className="flex items-center gap-2 font-mono text-xs tabular-nums">
+          {hasImage && (
+            <span
+              data-testid={`slot-image-count-${slot.slotNumber}`}
+              className="rounded-full border border-[#E5A93C]/40 bg-[#E5A93C]/10 px-2 py-0.5 text-[11px] font-medium text-[#E5A93C]"
+            >
+              {imageCount}/{MAX_IMAGES_PER_SLOT} gambar
+            </span>
+          )}
+          <span className="text-[#9CA3AF]">
+            {slot.duration}s · 9:16
+          </span>
+        </div>
       </div>
 
       {/* True 9:16 vertical media frame */}
@@ -144,7 +194,7 @@ export function SlotCard({
         onDrop={handleDrop}
         onDragOver={handleDragOver}
         onDragLeave={handleDragLeave}
-        className={`relative mx-auto mb-3 aspect-[9/16] max-h-[380px] w-full overflow-hidden rounded-lg bg-[#0D0E11] xl:max-h-[410px] ${
+        className={`relative mx-auto mb-2 aspect-[9/16] max-h-[380px] w-full overflow-hidden rounded-lg bg-[#0D0E11] xl:max-h-[410px] ${
           isDragging
             ? "ring-2 ring-[#E5A93C]"
             : hasImage || isCompleted
@@ -162,16 +212,23 @@ export function SlotCard({
             className="h-full w-full object-cover"
             aria-label={`Hasil video ${slotLabel}`}
           />
-        ) : hasImage && slot.imageDataUrl ? (
+        ) : hasImage && previewImage ? (
           <>
             <img
-              src={slot.imageDataUrl}
-              alt={slot.imageName || `Gambar permulaan ${slotLabel}`}
+              src={previewImage.dataUrl}
+              alt={previewImage.name || `Gambar ${safePreviewIndex + 1} ${slotLabel}`}
               referrerPolicy="no-referrer"
               className={`h-full w-full object-cover transition-opacity duration-200 ${
                 isGenerating ? "opacity-45" : "opacity-100"
               }`}
             />
+
+            {/* Reference index badge */}
+            {imageCount > 1 && !isGenerating && (
+              <span className="absolute left-3 top-3 rounded-md bg-black/70 px-2 py-1 font-mono text-[11px] font-medium text-[#F3F4F6]">
+                @Image{safePreviewIndex + 1}
+              </span>
+            )}
 
             {/* Generating scrim overlay */}
             {isGenerating && (
@@ -184,30 +241,34 @@ export function SlotCard({
                   {formatElapsed(slot.elapsedSec)}
                   {typeof slot.progress === "number" ? ` · ${Math.round(slot.progress)}%` : ""}
                 </p>
-                <p className="mt-2 text-xs text-[#D1D5DB]">Muse Video 2.0 sedang menganimasikan bingkai</p>
+                <p className="mt-2 text-xs text-[#D1D5DB]">
+                  Muse Video 2.0 sedang menganimasikan {imageCount > 1 ? `${imageCount} gambar rujukan` : "bingkai"}
+                </p>
               </div>
             )}
 
-            {/* Hover actions when idle */}
+            {/* Actions when idle */}
             {!isGenerating && (
               <div className="absolute inset-x-0 bottom-0 flex items-center justify-between gap-2 bg-gradient-to-t from-black/85 via-black/45 to-transparent p-3 pt-10">
-                <span className="truncate text-xs text-[#E5E7EB]" title={slot.imageName ?? undefined}>
-                  {slot.imageName || "Gambar dimuat naik"}
+                <span className="truncate text-xs text-[#E5E7EB]" title={previewImage.name}>
+                  {previewImage.name || "Gambar dimuat naik"}
                 </span>
                 <div className="flex shrink-0 items-center gap-1.5">
                   <button
                     type="button"
-                    onClick={triggerFileInput}
-                    aria-label={`Tukar gambar ${slotLabel}`}
-                    className="flex h-8 w-8 items-center justify-center rounded-md bg-black/70 text-[#F3F4F6] transition-colors hover:bg-[#E5A93C] hover:text-[#0D0E11] focus-visible:outline-2 focus-visible:outline-[#E5A93C]"
+                    onClick={() => triggerReplaceInput(safePreviewIndex)}
+                    aria-label={`Tukar gambar ${safePreviewIndex + 1} ${slotLabel}`}
+                    title="Tukar gambar ini"
+                    className="flex h-9 w-9 items-center justify-center rounded-md bg-black/70 text-[#F3F4F6] transition-colors hover:bg-[#E5A93C] hover:text-[#0D0E11] focus-visible:outline-2 focus-visible:outline-[#E5A93C]"
                   >
                     <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
                   </button>
                   <button
                     type="button"
-                    onClick={() => onRemoveImage(slot.id)}
-                    aria-label={`Padam gambar ${slotLabel}`}
-                    className="flex h-8 w-8 items-center justify-center rounded-md bg-black/70 text-[#F3F4F6] transition-colors hover:bg-[#EF4444] hover:text-white focus-visible:outline-2 focus-visible:outline-[#E5A93C]"
+                    onClick={() => onRemoveImageAt(slot.id, safePreviewIndex)}
+                    aria-label={`Padam gambar ${safePreviewIndex + 1} ${slotLabel}`}
+                    title="Padam gambar ini"
+                    className="flex h-9 w-9 items-center justify-center rounded-md bg-black/70 text-[#F3F4F6] transition-colors hover:bg-[#EF4444] hover:text-white focus-visible:outline-2 focus-visible:outline-[#E5A93C]"
                   >
                     <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                   </button>
@@ -241,16 +302,16 @@ export function SlotCard({
           <div className="flex h-full w-full flex-col items-center justify-center px-5 text-center">
             <Upload className="mb-3 h-7 w-7 text-[#9CA3AF]" aria-hidden="true" />
             <p className="text-sm font-medium text-[#F3F4F6]">Seret gambar ke sini</p>
-            <p className="mt-1 text-xs text-[#9CA3AF]">JPG, PNG atau WEBP · Maks 8 MB</p>
+            <p className="mt-1 text-xs text-[#9CA3AF]">Sehingga 3 gambar · JPG, PNG atau WEBP · Maks 8 MB setiap satu</p>
             <div className="mt-5 flex w-full flex-col gap-2">
               <button
                 type="button"
-                onClick={triggerFileInput}
+                onClick={triggerAddInput}
                 aria-label={`Muat naik gambar ke ${slotLabel}`}
                 className="flex min-h-10 w-full items-center justify-center gap-2 rounded-lg border border-white/[0.14] bg-white/[0.04] px-3 py-2 text-xs font-medium text-[#F3F4F6] transition-colors hover:bg-white/[0.09] focus-visible:outline-2 focus-visible:outline-[#E5A93C]"
               >
                 <ImagePlus className="h-4 w-4" aria-hidden="true" />
-                <span>Muat naik gambar</span>
+                <span>Muat naik gambar (maks 3)</span>
               </button>
               <button
                 type="button"
@@ -269,6 +330,80 @@ export function SlotCard({
           </div>
         )}
       </div>
+
+      {/* Thumbnail strip: up to 3 images per slot */}
+      {hasImage && (
+        <div className="mb-3" data-testid={`slot-thumbs-${slot.slotNumber}`}>
+          <div className="grid grid-cols-3 gap-2">
+            {images.map((img, index) => {
+              const selected = index === safePreviewIndex && !isCompleted;
+              return (
+                <div key={img.id} className="relative">
+                  <button
+                    type="button"
+                    onClick={() => setPreviewIndex(index)}
+                    aria-label={`Lihat gambar ${index + 1} ${slotLabel}`}
+                    aria-pressed={selected}
+                    className={`relative block aspect-square w-full overflow-hidden rounded-md bg-[#0D0E11] transition ${
+                      selected ? "ring-2 ring-[#E5A93C]" : "ring-1 ring-white/[0.1] hover:ring-white/[0.25]"
+                    }`}
+                  >
+                    <img
+                      src={img.dataUrl}
+                      alt={img.name || `Gambar ${index + 1}`}
+                      referrerPolicy="no-referrer"
+                      className="h-full w-full object-cover"
+                    />
+                    <span className="absolute bottom-1 left-1 rounded bg-black/70 px-1.5 py-0.5 font-mono text-[10px] text-[#F3F4F6]">
+                      {index + 1}
+                    </span>
+                  </button>
+                  {!isGenerating && (
+                    <button
+                      type="button"
+                      onClick={() => onRemoveImageAt(slot.id, index)}
+                      aria-label={`Buang gambar ${index + 1} ${slotLabel}`}
+                      className="absolute -right-1.5 -top-1.5 flex h-6 w-6 items-center justify-center rounded-full border border-white/[0.16] bg-[#1C1F26] text-[#F3F4F6] shadow hover:bg-[#EF4444] focus-visible:outline-2 focus-visible:outline-[#E5A93C]"
+                    >
+                      <X className="h-3 w-3" aria-hidden="true" />
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+            {imageCount < MAX_IMAGES_PER_SLOT &&
+              Array.from({ length: MAX_IMAGES_PER_SLOT - imageCount }).map((_, i) => (
+                <button
+                  key={`add-${i}`}
+                  type="button"
+                  onClick={triggerAddInput}
+                  disabled={isGenerating}
+                  aria-label={`Tambah gambar ke ${slotLabel}`}
+                  className="flex aspect-square w-full flex-col items-center justify-center gap-1 rounded-md border border-dashed border-white/[0.18] bg-[#0D0E11] text-[#9CA3AF] transition-colors hover:border-[#E5A93C]/70 hover:text-[#E5A93C] disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-[#E5A93C]"
+                >
+                  <Plus className="h-4 w-4" aria-hidden="true" />
+                  <span className="text-[10px] font-medium">Tambah</span>
+                </button>
+              ))}
+          </div>
+          <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px] text-[#9CA3AF]">
+            <span>
+              {imageCount}/{MAX_IMAGES_PER_SLOT} gambar dalam slot ini
+            </span>
+            {canAddMore ? (
+              <button
+                type="button"
+                onClick={() => onOpenSamplePicker(slot.id)}
+                className="font-medium text-[#E5A93C] hover:text-[#F0B954] focus-visible:outline-2 focus-visible:outline-[#E5A93C]"
+              >
+                + Contoh
+              </button>
+            ) : (
+              <span className="text-[#6B7280]">Slot penuh</span>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Prompt input + enhancer */}
       <div className="mb-3">

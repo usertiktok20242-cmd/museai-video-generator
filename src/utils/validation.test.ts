@@ -98,9 +98,11 @@ test("buildMusePayload produces 720p 9:16 payloads for Meta and OpenRouter", () 
     imageDataUrl: "data:image/jpeg;base64,abc",
   });
   assert.equal(metaPayload.model, "muse-video-2.0");
-  assert.equal(metaPayload.size, "720x1280");
-  assert.equal(metaPayload.aspect_ratio, "9:16");
-  assert.equal(metaPayload.seconds, 12);
+  assert.equal(metaPayload.ratio, "9:16");
+  assert.equal(metaPayload.duration, 12);
+  assert.equal("size" in metaPayload, false);
+  assert.equal("seconds" in metaPayload, false);
+  assert.equal("aspect_ratio" in metaPayload, false);
 
   const orPayload = buildMusePayload("openrouter", {
     prompt: "Camera glides forward gently",

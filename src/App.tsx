@@ -7,7 +7,7 @@ import { SamplePickerModal } from "./components/SamplePickerModal";
 import { HistoryView } from "./components/HistoryView";
 import { PromptGuideView } from "./components/PromptGuideView";
 import { SAMPLE_PHOTOS } from "./data/samples";
-import type { AppView, HistoryEntry, SamplePhoto, ServerConfig, VideoSlot } from "./types";
+import type { AppView, HistoryEntry, SamplePhoto, ServerConfig, SlotImage, VideoSlot } from "./types";
 import {
   DEFAULT_DURATION_SEC,
   MAX_DURATION_SEC,
@@ -16,8 +16,11 @@ import {
   countActiveSlots,
   createInitialSlots,
   getReadySlotIds,
+  MAX_IMAGES_PER_SLOT,
+  getSlotImages,
   mergeUploadedSlots,
   parseApiStatus,
+  withSlotImages,
   validateImageFile,
   validateSlotForGeneration,
 } from "./utils/validation";
@@ -40,6 +43,57 @@ function readFileAsDataUrl(file: File): Promise<string> {
     reader.readAsDataURL(file);
   });
 }
+
+/**
+ * Read an image file as a data URL, downscaling large phone photos (e.g. 4000px)
+ * so that up to 3 images per slot stay well under the upload limits.
+ */
+async function readImageFileOptimized(file: File): Promise<string> {
+  const original = await readFileAsDataUrl(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error("decode"));
+      el.src = original;
+    });
+    const maxSide = 1536;
+    const longest = Math.max(img.naturalWidth, img.naturalHeight);
+    const needsResize = longest > maxSide;
+    const needsReencode = file.size > 1.5 * 1024 * 1024;
+    if (!needsResize && !needsReencode) return original;
+    const scale = needsResize ? maxSide / longest : 1;
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+    canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return original;
+    const keepPng = file.type === "image/png" && file.size <= 4 * 1024 * 1024;
+    if (!keepPng) {
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+    }
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    const out = keepPng ? canvas.toDataURL("image/png") : canvas.toDataURL("image/jpeg", 0.9);
+    return out.length < original.length ? out : original;
+  } catch {
+    return original;
+  }
+}
+
+function makeSlotImage(dataUrl: string, name: string): SlotImage {
+  return { id: Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8), dataUrl, name };
+}
+
+const RESET_RESULT_FIELDS = {
+  jobId: null,
+  videoUrl: null,
+  errorMessage: null,
+  errorCode: null,
+  progress: null,
+  startedAt: null,
+  elapsedSec: 0,
+} as const;
 
 async function resolveImageAsDataUrl(src: string): Promise<string> {
   if (src.startsWith("data:")) return src;
@@ -188,40 +242,91 @@ export default function App() {
     }
   }, []);
 
-  const handleUploadSingleFile = useCallback(
-    async (slotId: string, file: File) => {
+  const handleAddImages = useCallback(
+    async (slotId: string, files: File[]) => {
+      const slot = slotsRef.current.find((s) => s.id === slotId);
+      if (!slot || slot.status === "queued" || slot.status === "processing") return;
+      const existing = getSlotImages(slot);
+      const room = MAX_IMAGES_PER_SLOT - existing.length;
+      if (room <= 0) {
+        showToast("Slot ini sudah penuh (3/3 gambar). Padam atau tukar salah satu gambar dahulu.", "error");
+        return;
+      }
+
+      const accepted: SlotImage[] = [];
+      for (const file of files) {
+        if (accepted.length >= room) break;
+        const check = validateImageFile(file);
+        if (!check.valid) {
+          showToast(file.name + ": " + (check.error || "Fail gambar tidak sah."), "error");
+          continue;
+        }
+        try {
+          const dataUrl = await readImageFileOptimized(file);
+          accepted.push(makeSlotImage(dataUrl, file.name));
+        } catch {
+          showToast("Gagal membaca " + file.name + ".", "error");
+        }
+      }
+      if (files.length > room) {
+        showToast("Maksimum 3 gambar bagi setiap slot. " + room + " gambar sahaja ditambah.", "info");
+      }
+      if (accepted.length === 0) return;
+
+      clearSlotTimers(slotId);
+      setSlots((prev) =>
+        prev.map((s) => {
+          if (s.id !== slotId) return s;
+          const next = withSlotImages(s, [...getSlotImages(s), ...accepted]);
+          return { ...next, ...RESET_RESULT_FIELDS, status: "ready" };
+        })
+      );
+    },
+    [clearSlotTimers, showToast]
+  );
+
+  const handleReplaceImageAt = useCallback(
+    async (slotId: string, imageIndex: number, file: File) => {
+      const slot = slotsRef.current.find((s) => s.id === slotId);
+      if (!slot || slot.status === "queued" || slot.status === "processing") return;
       const check = validateImageFile(file);
       if (!check.valid) {
         showToast(check.error || "Fail gambar tidak sah.", "error");
         return;
       }
       try {
-        const dataUrl = await readFileAsDataUrl(file);
+        const dataUrl = await readImageFileOptimized(file);
         clearSlotTimers(slotId);
         setSlots((prev) =>
-          prev.map((slot) =>
-            slot.id === slotId
-              ? {
-                  ...slot,
-                  imageDataUrl: dataUrl,
-                  imageName: file.name,
-                  status: "ready",
-                  jobId: null,
-                  videoUrl: null,
-                  errorMessage: null,
-                  errorCode: null,
-                  progress: null,
-                  startedAt: null,
-                  elapsedSec: 0,
-                }
-              : slot
-          )
+          prev.map((s) => {
+            if (s.id !== slotId) return s;
+            const list = getSlotImages(s);
+            if (imageIndex < 0 || imageIndex >= list.length) return s;
+            const nextList = list.map((img, i) => (i === imageIndex ? makeSlotImage(dataUrl, file.name) : img));
+            const next = withSlotImages(s, nextList);
+            return { ...next, ...RESET_RESULT_FIELDS, status: "ready" };
+          })
         );
       } catch (err) {
         showToast(err instanceof Error ? err.message : "Gagal memuat naik gambar.", "error");
       }
     },
     [clearSlotTimers, showToast]
+  );
+
+  const handleRemoveImageAt = useCallback(
+    (slotId: string, imageIndex: number) => {
+      clearSlotTimers(slotId);
+      setSlots((prev) =>
+        prev.map((slot) => {
+          if (slot.id !== slotId) return slot;
+          const remaining = getSlotImages(slot).filter((_, i) => i !== imageIndex);
+          const next = withSlotImages(slot, remaining);
+          return { ...next, ...RESET_RESULT_FIELDS, status: remaining.length > 0 ? "ready" : "empty" };
+        })
+      );
+    },
+    [clearSlotTimers]
   );
 
   const handleBatchUpload = async (event: ChangeEvent<HTMLInputElement>) => {
@@ -237,7 +342,7 @@ export default function App() {
         continue;
       }
       try {
-        const imageDataUrl = await readFileAsDataUrl(file);
+        const imageDataUrl = await readImageFileOptimized(file);
         validUploads.push({ imageDataUrl, imageName: file.name });
       } catch {
         showToast(`Gagal membaca ${file.name}.`, "error");
@@ -249,32 +354,6 @@ export default function App() {
       showToast(`${validUploads.length} gambar dimuatkan ke slot studio.`, "info");
     }
   };
-
-  const handleRemoveImage = useCallback(
-    (slotId: string) => {
-      clearSlotTimers(slotId);
-      setSlots((prev) =>
-        prev.map((slot) =>
-          slot.id === slotId
-            ? {
-                ...slot,
-                imageDataUrl: null,
-                imageName: null,
-                status: "empty",
-                jobId: null,
-                videoUrl: null,
-                errorMessage: null,
-                errorCode: null,
-                progress: null,
-                startedAt: null,
-                elapsedSec: 0,
-              }
-            : slot
-        )
-      );
-    },
-    [clearSlotTimers]
-  );
 
   const handlePromptChange = useCallback((slotId: string, prompt: string) => {
     setSlots((prev) =>
@@ -325,32 +404,37 @@ export default function App() {
     (sample: SamplePhoto) => {
       const targetId =
         samplePickerSlotId ?? slotsRef.current.find((s) => s.status === "empty")?.id ?? slotsRef.current[0].id;
+      const target = slotsRef.current.find((s) => s.id === targetId);
+      if (target && (target.status === "queued" || target.status === "processing")) {
+        showToast("Slot ini sedang menjana video.", "info");
+        return;
+      }
+      const existing = target ? getSlotImages(target) : [];
+      if (existing.length >= MAX_IMAGES_PER_SLOT) {
+        showToast("Slot ini sudah penuh (3/3 gambar). Padam salah satu gambar dahulu.", "error");
+        setSamplePickerOpen(false);
+        setSamplePickerSlotId(null);
+        return;
+      }
       clearSlotTimers(targetId);
       setSlots((prev) =>
-        prev.map((slot) =>
-          slot.id === targetId
-            ? {
-                ...slot,
-                imageDataUrl: sample.src,
-                imageName: `${sample.title}.jpg`,
-                prompt: slot.prompt.trim() ? slot.prompt : sample.defaultPrompt,
-                duration: clampDuration(sample.suggestedDuration),
-                status: "ready",
-                jobId: null,
-                videoUrl: null,
-                errorMessage: null,
-                errorCode: null,
-                progress: null,
-                startedAt: null,
-                elapsedSec: 0,
-              }
-            : slot
-        )
+        prev.map((slot) => {
+          if (slot.id !== targetId) return slot;
+          const current = getSlotImages(slot);
+          const next = withSlotImages(slot, [...current, makeSlotImage(sample.src, `${sample.title}.jpg`)]);
+          return {
+            ...next,
+            prompt: slot.prompt.trim() ? slot.prompt : sample.defaultPrompt,
+            duration: current.length === 0 ? clampDuration(sample.suggestedDuration) : slot.duration,
+            status: "ready",
+            ...RESET_RESULT_FIELDS,
+          };
+        })
       );
       setSamplePickerOpen(false);
       setSamplePickerSlotId(null);
     },
-    [clearSlotTimers, samplePickerSlotId]
+    [clearSlotTimers, samplePickerSlotId, showToast]
   );
 
   const handleLoadAllSamples = useCallback(() => {
@@ -367,6 +451,7 @@ export default function App() {
           ...slot,
           imageDataUrl: sample.src,
           imageName: `${sample.title}.jpg`,
+          images: [makeSlotImage(sample.src, `${sample.title}.jpg`)],
           prompt: sample.defaultPrompt,
           duration: clampDuration(sample.suggestedDuration),
           status: "ready",
@@ -594,17 +679,21 @@ export default function App() {
       };
 
       try {
-        const imageDataUrl = await resolveImageAsDataUrl(slot.imageDataUrl!);
+        const imageDataUrls = await Promise.all(
+          getSlotImages(slot).map((img) => resolveImageAsDataUrl(img.dataUrl))
+        );
         const res = await fetch("/api/videos", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           signal: ctrl.signal,
           body: JSON.stringify({
-            imageDataUrl,
+            imageDataUrl: imageDataUrls[0],
+            imageDataUrls,
             prompt: snapshotMeta.prompt,
             duration: snapshotMeta.duration,
             resolution: "720p",
             aspectRatio: "9:16",
+            ratio: "9:16",
           }),
         });
 
@@ -874,9 +963,10 @@ export default function App() {
                   key={slot.id}
                   slot={slot}
                   hasPromptHelper={serverConfig?.hasPromptHelper ?? false}
-                  onUploadFile={handleUploadSingleFile}
+                  onAddImages={handleAddImages}
+                  onReplaceImage={handleReplaceImageAt}
+                  onRemoveImageAt={handleRemoveImageAt}
                   onOpenSamplePicker={(id) => handleOpenSamplePicker(id)}
-                  onRemoveImage={handleRemoveImage}
                   onPromptChange={handlePromptChange}
                   onDurationChange={handleDurationChange}
                   onEnhancePrompt={handleEnhancePrompt}
